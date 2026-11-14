@@ -30,8 +30,31 @@ import {
 } from "../http.ts";
 import type { Route } from "../types.ts";
 
-/** React 前端构建产物目录（frontend/dist），页面与静态资源都从这里发。 */
-const reactDist = resolve(import.meta.dirname ?? ".", "../../../frontend/dist");
+/**
+ * React 前端构建产物目录（frontend/dist），页面与静态资源都从这里发。
+ *
+ * 本模块在两种布局下运行，模块加载时探测的是哪一种没法硬编码（v0.3.4/v0.3.5 踩过的坑：
+ * 目录分层重构把相对深度从 `../frontend/dist` 改成 `../../../frontend/dist`，dev 里正好、
+ * 捆包布局 backend/src/server.mjs 下却跳出安装目录，用户装好就是「前端还没构建」页）：
+ *   - dev / 源码运行：src/server/routes/pages.ts → 仓库根/frontend/dist；
+ *   - 捆包（安装包）：backend/src/server.mjs → backend/frontend/dist。
+ * 两者的共同点只有一个：**从本文件所在目录逐级向上，总会先撞见一个挂着
+ * frontend/dist/index.html 的祖先**。所以向上有限层搜索，都不命中才退回 dev 口径——
+ * 退回值只服务于缺 dist 时的提示页文案，不再被当作可用路径使用。
+ */
+function findReactDist(): string {
+  const start = resolve(import.meta.dirname ?? ".");
+  let dir = start;
+  for (let depth = 0; depth < 5 && existsSync(dir); depth++) {
+    const candidate = resolve(dir, "frontend/dist");
+    if (existsSync(joinPath(candidate, "index.html"))) return candidate;
+    const parent = resolve(dir, "..");
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return resolve(start, "../../../frontend/dist");
+}
+const reactDist = findReactDist();
 const reactEntry = existsSync(joinPath(reactDist, "index.html"));
 /** dist 根下逐条白名单发出的固定静态图：应用图标 + 两张内置头像。文件名不带 hash，只给短缓存。 */
 const ROOT_IMAGE_ASSETS = new Set(["/icon.png", "/xiaomo.png", "/assistant.png"]);

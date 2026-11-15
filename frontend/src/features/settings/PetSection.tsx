@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import ToggleSwitch from "../../components/ToggleSwitch";
-import { describePetShowFailure, hidePetWindow, isPetRuntime, movePetWindow, resizePetWindow, showPetWindow } from "../../lib/pet-window";
+import { describePetShowFailure, hidePetWindow, isPetRuntime, movePetWindow, notifyPetSettingsChanged, resizePetWindow, showPetWindow } from "../../lib/pet-window";
 import { openExternal } from "../../lib/open-external";
 import { PET_DEFAULT_SKIN, PET_HEIGHT_RATIO, PET_SKINS } from "../pet/petAssets";
 import type { PetSettings } from "../../types";
@@ -59,6 +59,7 @@ export default function PetSection({
 
   const save = async (patch: Partial<PetSettings>): Promise<boolean> => {
     const ok = await onSave(patch);
+    if (ok) void notifyPetSettingsChanged(); // 跨窗推送：宠物窗立刻和解，不等轮询兜底
     setNote(ok ? "已保存。" : "保存失败，请重试。");
     return ok;
   };

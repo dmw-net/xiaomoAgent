@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties, type Keyb
 import { createPortal } from "react-dom";
 import { chatApi, settingsApi } from "../../api";
 import type { PetSettings } from "../../types";
-import { hidePetWindow, movePetWindow, openAssistantInMainWindow, resizePetWindow, setPetAlwaysOnTop, setPetHit, showMainWindow } from "../../lib/pet-window";
+import { hidePetWindow, isPetRuntime, movePetWindow, openAssistantInMainWindow, resizePetWindow, setPetAlwaysOnTop, setPetHit, showMainWindow } from "../../lib/pet-window";
 import { PET_BUBBLE_BOTTOM, PET_CHAR_TOP, PET_DEFAULT_SKIN, PET_HEIGHT_RATIO, PET_VIDEO_STYLE, animLabel, animUrl, pick, skinOf } from "./petAssets";
 import { createSquashDriver, landingSquash } from "./motion";
 import { emitPetSettingsChanged } from "./petEvents";
@@ -258,6 +258,46 @@ export default function PetView({ variant = "window", externalSettings }: {
     setPetHit(PET_CHAR_TOP, active);
   }, [inline]);
 
+  /**
+   * 设置与外壳窗口的和解：以服务端**同一份快照**为准，同时对齐页面体型与窗口尺寸。
+   * 事件驱动的 resize 监听只是一次性信号——重拉失败一次（后端抖动）或被菜单守卫
+   * 吞掉，页面就永远按旧体型渲染、窗口按新尺寸开着：角色越界被裁、气泡只剩下半截
+   * （看上去像「高分屏适配」问题，其实几何全是逻辑像素、与分辨率无关）。
+   * 轮询 / focus / 设置页跨窗推送 / resize 四路都汇到这里，任何一路失手其余兜底。
+   */
+  const reconcileFromServer = useCallback((): void => {
+    if (inline) return;
+    // 守卫放同步段：拖拽/甩抛/菜单/吃白饭期间窗口尺寸是刻意的临时态，不许按设置
+    // 拽回去（游戏场地靠扩窗腾出来的，被 resize 监听缩回去就是场地当场坍塌）。
+    if (dragRef.current || flingRef.current !== null) return;
+    if (menuOpenRef.current || gameActiveRef.current) return;
+    void settingsApi.fetchSettings().then((snap) => {
+      // 结算前复查：发起时干净、回落时可能已经在拖拽/开菜单了。
+      if (dragRef.current || flingRef.current !== null) return;
+      if (menuOpenRef.current || gameActiveRef.current) return;
+      const pet = snap.pet;
+      if (!pet) return;
+      // 与首载路径同一语义：设置里关了桌宠或移进主界面，就收窗（再召唤归设置页）。
+      if (!pet.enabled || pet.displayMode === "in-app") {
+        void hidePetWindow();
+        return;
+      }
+      const petHeight = Math.round(pet.size * PET_HEIGHT_RATIO);
+      // 页面体型与窗口尺寸出自同一份快照；尺寸没差就不发 set_size——同尺寸的
+      // set_size 同样会触发一次 resize 事件，放开就是 250ms 一次的拉库打转。
+      if (window.innerWidth !== pet.size || window.innerHeight !== petHeight) {
+        void resizePetWindow(pet.size, petHeight);
+      }
+      settingsRef.current = pet;
+      setSettings(pet);
+      // 分辨率切换不产生任何事件（screen.availWidth/Height 静默变化）：
+      // 每次和解顺手把位置钳回当前屏幕，旧分辨率存下的位置不至于开在屏外。
+      const clamped = clampPosition(posRef.current.x, posRef.current.y, pet.size, screenSize());
+      if (clamped.x !== posRef.current.x || clamped.y !== posRef.current.y) applyPos(clamped);
+      pushHitRect(false);
+    }).catch(() => undefined); // 失败等下一轮：interval / focus / 推送 / resize 都是重试入口
+  }, [applyPos, inline, pushHitRect]);
+
   // 独立窗口形态：设置自取，窗口尺寸/位置/置顶/命中区一起同步。
   useEffect(() => {
     if (inline) return;
@@ -298,39 +338,46 @@ export default function PetView({ variant = "window", externalSettings }: {
   }, [applyPos, externalSettings, inline]);
 
   // 体型可以在设置页随时改：外壳窗口尺寸跟着变，页面的 resize 事件是唯一可靠信号
-  // （set_size 必触发）。 debounce 后重拉设置，同步 --pet-size、位置与命中区，
+  // （set_size 必触发）。debounce 后走和解：同步 --pet-size、窗口尺寸、位置与命中区，
   // 否则旧体型的画面塞在新尺寸的窗口里，角色只剩一个角。
+  // 菜单/游戏/拖拽期间的扩缩窗是刻意的，守卫在 reconcileFromServer 里统一把关。
   useEffect(() => {
     if (inline || !settings?.enabled) return;
     let timer: number | null = null;
     const onResize = (): void => {
       if (timer !== null) window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        if (menuOpenRef.current) return; // 菜单开着时的窗口变大是给菜单腾地方，别缩回去
-        settingsApi.fetchSettings().then((snap) => {
-          const pet = snap.pet;
-          if (!pet) return;
-          setSettings(pet);
-          settingsRef.current = pet;
-          const petHeight = Math.round(pet.size * PET_HEIGHT_RATIO);
-          void resizePetWindow(pet.size, petHeight);
-          const next = clampPosition(
-            typeof pet.x === "number" ? pet.x : posRef.current.x,
-            typeof pet.y === "number" ? pet.y : posRef.current.y,
-            pet.size,
-            screenSize(),
-          );
-          applyPos(next);
-          pushHitRect(false);
-        }).catch(() => undefined);
-      }, 250);
+      timer = window.setTimeout(reconcileFromServer, 250);
     };
     window.addEventListener("resize", onResize);
     return () => {
       window.removeEventListener("resize", onResize);
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [applyPos, inline, pushHitRect, settings?.enabled]);
+  }, [inline, reconcileFromServer, settings?.enabled]);
+
+  // 和解的三路兜底：轮询（任何一次性失败 ≤10s 自愈）、窗口 focus、设置页跨窗推送。
+  // 分辨率切换不触发 resize，位置重钳也靠这里的轮询完成。
+  useEffect(() => {
+    if (inline || !settings?.enabled || !isPetRuntime()) return;
+    const reconcile = (): void => reconcileFromServer();
+    const timer = window.setInterval(reconcile, 10_000);
+    window.addEventListener("focus", reconcile);
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) => listen("xiaomo:pet-settings", reconcile))
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined); // 非外壳/旧壳没有 event 权限：轮询与 resize 仍然兜底
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", reconcile);
+      unlisten?.();
+    };
+  }, [inline, reconcileFromServer, settings?.enabled]);
 
   // 内嵌形态：主窗口视口变化（改尺寸、分屏）时把角色钳回视口内。
   useEffect(() => {

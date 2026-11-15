@@ -197,6 +197,9 @@ body[data-pet="1"] {
   font-size: var(--text-sm);
   line-height: 1.45;
   white-space: nowrap;
+  /* 长预览（来消息联动「联系人：预览」）超出窗口宽时收省略号，不在窗口边切半个字形。 */
+  overflow: hidden;
+  text-overflow: ellipsis;
   animation: petBubbleIn var(--dur-fast) var(--ease-out);
 }
 

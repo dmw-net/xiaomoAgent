@@ -124,6 +124,24 @@ export async function showMainWindow(): Promise<boolean> {
 }
 
 /**
+ * 设置页保存桌宠设置后的跨窗推送（emitTo 宠物窗）：宠物窗页面收到立刻和解
+ * （体型/开关/透明度当场生效），不等 ≤10s 的轮询兜底。core:event 已在
+ * core:default 授权内（xiaomo:open-assistant 同款通道），旧安装壳同样支持。
+ * 失败静默：宠物窗的轮询与 resize 监听仍是兜底路径。
+ */
+export async function notifyPetSettingsChanged(): Promise<boolean> {
+  if (!isPetRuntime()) return false;
+  try {
+    const { emitTo } = await import("@tauri-apps/api/event");
+    await emitTo("pet", "xiaomo:pet-settings", {});
+    return true;
+  } catch (error) {
+    console.warn("[pet] 推送桌宠设置变更失败", error);
+    return false;
+  }
+}
+
+/**
  * 主窗里打开助手弹窗（桌宠菜单「找小茉聊聊」）：先唤主窗（可能藏在托盘），
  * 再 emitTo 把打开事件送到主窗——CustomEvent 不跨窗，core:event 已在
  * core:default 授权内，无需新权限/新命令（旧安装壳同样支持）。

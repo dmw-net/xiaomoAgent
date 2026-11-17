@@ -25,6 +25,7 @@
     "allow-pet-window-resize",
     "allow-pet-window-set-always-on-top",
     "allow-pet-window-set-hit",
-    "allow-pet-window-show-main"
+    "allow-pet-window-show-main",
+    "allow-pet-page-loaded"
   ]
 }

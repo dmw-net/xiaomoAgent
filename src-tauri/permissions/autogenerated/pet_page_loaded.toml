@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pet-page-loaded"
+description = "Enables the pet_page_loaded command without any pre-configured scope."
+commands.allow = ["pet_page_loaded"]
+
+[[permission]]
+identifier = "deny-pet-page-loaded"
+description = "Denies the pet_page_loaded command without any pre-configured scope."
+commands.deny = ["pet_page_loaded"]

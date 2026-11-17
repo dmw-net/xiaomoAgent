@@ -875,9 +875,11 @@ export default function PetView({ variant = "window", externalSettings }: {
     setMenu(true);
     // 独立窗口：菜单比宠物窗大——向右下扩窗给菜单与飞出子面板腾地方（关菜单时复原）。
     // 扩窗期间钩子几何（按宠物盒算）失真，直接 pushHitRect(true) 全窗放行，关菜单交还。
+    // 吃白饭进行中窗口已是游戏场尺寸（比菜单需求大得多），不再改尺寸——
+    // 这里任何 set_size 都会把游戏场裁掉（计分牌只剩底部一截戳进窗口顶）。
     if (!inline) {
       const pet = settingsRef.current;
-      if (pet) {
+      if (pet && !gameActiveRef.current) {
         const growW = Math.max(0, 270 - Math.round(pet.size / 2));
         void resizePetWindow(pet.size + growW, Math.round(pet.size * PET_HEIGHT_RATIO) + 240);
       }
@@ -1025,9 +1027,12 @@ export default function PetView({ variant = "window", externalSettings }: {
     setAnimCatOpen(null);
     setFlyoutPos(null);
     // 独立窗口：菜单开着时曾向右下扩窗（给菜单/飞出面板腾地方），关菜单复原回宠物盒。
+    // 吃白饭进行中不动尺寸：游戏场还开着，复原交给 haltGame 的收场路径。
     if (!inline) {
       const pet = settingsRef.current;
-      if (pet) void resizePetWindow(pet.size, Math.round(pet.size * PET_HEIGHT_RATIO));
+      if (pet && !gameActiveRef.current) {
+        void resizePetWindow(pet.size, Math.round(pet.size * PET_HEIGHT_RATIO));
+      }
       pushHitRect(false);
     }
   };

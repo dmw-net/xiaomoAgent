@@ -56,6 +56,22 @@ export function describePetShowFailure(error?: string): string {
   return `桌宠窗口没有打开：${error}`;
 }
 
+/**
+ * 宠物窗页面挂载完成信号：壳层的兜底导航与看门狗靠它判断「页面真的加载了」。
+ * window.url() 返回的是请求 URL 而非真实文档 URL，壳层无法自己分辨页面是否
+ * 卡死在 about:blank——必须由页面显式上报。失败静默：壳层超时后自行重建。
+ */
+export async function notifyPetPageLoaded(): Promise<boolean> {
+  if (!isPetRuntime()) return false;
+  try {
+    await invoke("pet_page_loaded");
+    return true;
+  } catch (error) {
+    console.warn("[pet] 上报页面就绪信号失败", error);
+    return false;
+  }
+}
+
 export async function hidePetWindow(): Promise<boolean> {
   if (!isPetRuntime()) return false;
   try {

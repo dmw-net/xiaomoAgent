@@ -1870,7 +1870,9 @@ button.sm { padding: var(--space-3) var(--space-5); font-size: var(--text-note);
 .md-pre {
   margin: var(--space-2) 0; padding: var(--space-3) var(--space-4);
   border-radius: var(--radius-md); background: var(--bg-sunken);
-  white-space: pre-wrap; word-break: break-word; overflow-x: auto;
+  white-space: pre-wrap; word-break: break-word; overflow: auto;
+  /* 长代码块封顶：正文是消息流里唯一高度无上界的行，超长时块内滚动，不再把整行撑爆。 */
+  max-height: 360px;
   font-family: var(--font-mono); font-size: .92em; line-height: 1.55;
 }
 

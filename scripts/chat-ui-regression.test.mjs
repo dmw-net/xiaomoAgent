@@ -555,4 +555,29 @@ assert(/function statusSnapshot\(\)[\s\S]*?const s = settingsSnapshot\(\)/.test(
 assert(!/\.\.\.s\.(model|profiles|capabilities|persona)\b/.test(assistantBackendSource),
   "快照禁止 spread 含 apiKey 的配置对象");
 
+// ── 载入性能：首屏窗口 + 滚动到顶自动补页 ──────────────────────
+// 首屏收窄靠服务端 CHAT_FIRST_PAGE，前端靠 olderRemaining 解耦，两边各写阈值会悄悄失效。
+assert(/export const CHAT_FIRST_PAGE = 120;/.test(agentSource),
+  "首屏必须是 120 条：500 条实测 250KB 载荷、切会话重敲整页，是载入性能的主要成本");
+assert(/export const CHAT_EARLIER_PAGE = 200;/.test(agentSource),
+  "「载入更早」每页仍是 200，与首屏分开定义");
+assert(/const EARLIEST_HINT_MIN_ROWS = 60;/.test(chatSource),
+  "「已经到最早了」阈值要跟着首屏下调，短会话不挂这句");
+// 按钮与滚动补页必须共用一条路径；两条各自 fetchEarlierMessages 会并发/重复翻页。
+assert(/const loadEarlierRef = useRef<\(\(\) => void\) \| null>\(null\);/.test(chatSource)
+  && /loadEarlierRef\.current = \(\): void =>/.test(chatSource)
+  && /new IntersectionObserver/.test(chatSource)
+  && /rootMargin: "80px 0px 0px 0px"/.test(chatSource),
+  "滚动到顶自动补页要观察「载入更早」行，且与按钮共用 loadEarlierRef");
+assert(/const earlierBusyRef = useRef\(false\)/.test(chatSource)
+  && /if \(earlierBusyRef\.current \|\| olderLeft <= 0\) return;/.test(chatSource),
+  "补页在飞闸要读同步 ref，不能读 setState 的 earlierBusy（连点/IO+按钮并发会翻两页）");
+assert(/earlierAnchorRef\.current = capture/.test(chatSource)
+  && /data-id="\$\{saved\.anchorId\}"/.test(chatSource)
+  && /el\.scrollTop \+= row\.getBoundingClientRect\(\)\.top/.test(chatSource),
+  "补页前后按 data-id 锚点保住视口，不能靠浏览器 scroll anchoring（异步图片会跳）");
+// 代码块是消息流里唯一高度无上界的行，必须封顶；消息图片已有 110~260px 上界 + 收敛循环，保持原样。
+assert(/\.md-pre \{[^}]*max-height: 360px;[^}]*\}/s.test(foundationCss),
+  "长代码块要在块内滚动，不再把整行撑爆（虚拟化前的行高约束）");
+
 console.log("聊天与助手权限 UI 回归测试：全部通过");

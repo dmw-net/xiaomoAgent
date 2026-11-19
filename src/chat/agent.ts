@@ -480,11 +480,14 @@ function parseStoredAttachmentMeta(raw: unknown): MessageAttachmentMeta[] | unde
 }
 
 /**
- * 聊天窗口的两档大小：首屏 500 条、每点一次「载入更早」再回 200 条。
+ * 聊天窗口的两档大小：首屏 120 条、每回「载入更早」再取 200 条。
+ * 首屏从 500 收窄到 120：实测切会话时 500 行要重敲整页（250KB 原始载荷、
+ * 线上也有 57KB），而绝大多数会话根本翻不到第 120 条之前；更早的历史
+ * 由「载入更早」按钮/滚动到顶按需补齐，滚动契约不变。
  * 只有这一处定义：还有没有更早的页由服务端按剩余行数直接下发，
  * 前后端各写一个阈值反推的话，改一边就会悄悄失效（改成 300 后前端会以为到底了）。
  */
-export const CHAT_FIRST_PAGE = 500;
+export const CHAT_FIRST_PAGE = 120;
 export const CHAT_EARLIER_PAGE = 200;
 
 export function messagesSince(contactId: string, sinceId: number, limit = 100, conversationId = localConversationId(contactId)): MessageRow[] {

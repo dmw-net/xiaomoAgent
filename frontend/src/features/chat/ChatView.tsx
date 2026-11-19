@@ -66,11 +66,10 @@ const msgsSeed = new Map<string, MessageRow[]>();
 /** 种子缓存容量。Map 的迭代顺序即插入顺序，先删再插等于 LRU。 */
 const SEED_MAX = 5;
 
-/** 「已经到最早了」提示的最低加载量。首屏一页就是几百条（后端 CHAT_FIRST_PAGE=500，
- *  「载入更早」一页 200，同一量级取 200）：不到这个量说明会话本身就短、用户没翻过页，
- *  顶部挂这句纯属占地方——新会话发完第一句顶上就写着"已经到最早了"，像句废话。
- *  超过它才值得说破"上面真的没有了"。 */
-const EARLIEST_HINT_MIN_ROWS = 200;
+/** 「已经到最早了」提示的最低加载量。首屏 120 条（后端 CHAT_FIRST_PAGE=120），
+ *  阈值降到 60（约半屏）是为了：短会话/新会话没翻过页时不挂这句——刚发完第一句顶上
+ *  就写"已经到最早了"像句废话；但真正翻过「载入更早」的会话到了顶就该看到它。 */
+const EARLIEST_HINT_MIN_ROWS = 60;
 /** 上下文各分量的白话名：后端给的是「系统提示词 / 记忆召回」这类内部词，界面换成用户能看懂的说法。 */
 const CTX_PART_LABEL: Record<string, string> = {
   system: "联系人的人设与规则",
@@ -1916,6 +1915,75 @@ export default function ChatView({ characterName, ownerName, ownerAvatar, contac
 
   const [bootErr, setBootErr] = useState("");
   const [earlierBusy, setEarlierBusy] = useState(false);
+  // 「载入更早」的同步在飞闸与视口锚点。按钮与顶部哨兵共用同一条加载路径，
+  // 两者可能同一拍触发，守卫必须读同步 ref 而不是 setState 的 earlierBusy（见 pitfalls）。
+  const earlierBusyRef = useRef(false);
+  const earlierAnchorRef = useRef<{ anchorId: number; offset: number } | null>(null);
+  const earlierRowRef = useRef<HTMLDivElement>(null);
+  const loadEarlierRef = useRef<(() => void) | null>(null);
+
+  /** 补一页更早的消息。按钮与「滚到顶自动补页」共用，补页前后按 data-id 锚点保住视口。 */
+  loadEarlierRef.current = (): void => {
+    if (earlierBusyRef.current || olderLeft <= 0) return;
+    const el = logRef.current;
+    const first = msgs[0];
+    if (!el || !first) return;
+    // 记下当前压在视口顶上的那条行，补页后用同一条把视口对回原位。
+    const top = el.getBoundingClientRect().top;
+    let anchor: HTMLElement | null = null;
+    for (const row of el.querySelectorAll<HTMLElement>(".msg-row[data-id]")) {
+      if (row.getBoundingClientRect().bottom > top) { anchor = row; break; }
+    }
+    const anchorId = anchor ? Number(anchor.dataset.id) : NaN;
+    const capture = Number.isFinite(anchorId) && anchorId > 0
+      ? { anchorId, offset: Math.round(anchor!.getBoundingClientRect().top - top) }
+      : null;
+    earlierBusyRef.current = true;
+    setEarlierBusy(true);
+    void chatApi.fetchEarlierMessages(first.id, cid, conversationId).then((d) => {
+      if (!mountedRef.current) return;
+      if (d.messages.length > 0) {
+        earlierAnchorRef.current = capture; // 只有真补进了行才认这个锚点
+        setMsgs((prev) => [...d.messages, ...prev]);
+      }
+      // 还剩多少条由服务端报（olderRemaining），不靠本地行数反推。
+      setOlderLeft(d.olderRemaining ?? 0);
+    }).catch(() => { addNotice("没读到更早的消息，稍后再试"); })
+      .finally(() => {
+        earlierBusyRef.current = false;
+        if (mountedRef.current) setEarlierBusy(false);
+      });
+  };
+
+  // 补页 commit 后把锚点行对回补页前的视口偏移：不靠浏览器 scroll anchoring
+  // （它对本容器里的绝对定位/异步图片不可靠），与切会话恢复阅读位置同一套矩形差手法。
+  useLayoutEffect(() => {
+    const saved = earlierAnchorRef.current;
+    if (saved === null) return;
+    earlierAnchorRef.current = null;
+    const el = logRef.current;
+    const row = el?.querySelector<HTMLElement>(`.msg-row[data-id="${saved.anchorId}"]`);
+    if (!el || !row) return;
+    const prev = el.style.scrollBehavior;
+    el.style.scrollBehavior = "auto";
+    scrollSeqRef.current += 1; // 显式定位：叫停可能还在跑的落底收敛
+    el.scrollTop += row.getBoundingClientRect().top - el.getBoundingClientRect().top - saved.offset;
+    el.style.scrollBehavior = prev;
+  }, [msgs]);
+
+  // 滚到顶自动补页：观察「载入更早」那一行，进入视口上缘就补一页，省掉手动点击。
+  // 只在有更早历史、首屏已落位后挂观察器；补页后 olderLeft 变化会重挂，
+  // 锚点定位把那一行推出上缘，不会连发。
+  useEffect(() => {
+    const el = logRef.current;
+    const row = earlierRowRef.current;
+    if (!loaded || olderLeft <= 0 || !el || !row) return;
+    const io = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) loadEarlierRef.current?.();
+    }, { root: el, rootMargin: "80px 0px 0px 0px" });
+    io.observe(row);
+    return () => io.disconnect();
+  }, [loaded, olderLeft]);
 
   /** 首屏全量拉取。失败也必须置 loaded 并给出可见的重试入口。 */
   const boot = useCallback((): void => {
@@ -3234,20 +3302,13 @@ export default function ChatView({ characterName, ownerName, ownerAvatar, contac
           if (at) bottomIdRef.current = lastIdRef.current;
         }}>
         {olderLeft > 0 && msgs.length > 0 && (
-          // 专用窄条控件（.load-earlier，样式在 experience.css 末尾）：明确可点的按钮，
-          // 点击走 fetchEarlierMessages + 服务端报剩余数，滚动锚定逻辑不变。
-          <div className="load-earlier-row">
-            <button type="button" className="load-earlier" disabled={earlierBusy} onClick={() => {
-              const first = msgs[0];
-              if (!first) return;
-              setEarlierBusy(true);
-              void chatApi.fetchEarlierMessages(first.id, cid, conversationId).then((d) => {
-                if (d.messages.length > 0) setMsgs((prev) => [...d.messages, ...prev]);
-                // 还剩多少条由服务端报（olderRemaining），不靠本地行数反推。
-                setOlderLeft(d.olderRemaining ?? 0);
-              }).catch(() => { addNotice("没读到更早的消息，稍后再试"); })
-                .finally(() => { setEarlierBusy(false); });
-            }}>{earlierBusy ? "读取中…" : `载入更早的消息（还有 ${olderLeft} 条）`}</button>
+          // 专用窄条控件（.load-earlier，样式在 experience.css 末尾）：滚动到顶会自动补页，
+          // 这颗按钮是显式兜底（读屏用户、IO 未触发时）。两者共用 loadEarlierRef。
+          <div className="load-earlier-row" ref={earlierRowRef}>
+            <button type="button" className="load-earlier" disabled={earlierBusy}
+              onClick={() => loadEarlierRef.current?.()}>
+              {earlierBusy ? "读取中…" : `载入更早的消息（还有 ${olderLeft} 条）`}
+            </button>
           </div>
         )}
         {/* 翻到顶了说一句总数：长会话里"上面还有没有"这件事，一句「已经到最早了」就交代清楚。

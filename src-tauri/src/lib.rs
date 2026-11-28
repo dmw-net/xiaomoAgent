@@ -267,6 +267,9 @@ pub fn run() {
             pet_window_hide,
             pet_window_move,
             pet_window_resize,
+            pet_window_start_dragging,
+            pet_window_position,
+            pet_window_drag_released,
             pet_window_set_always_on_top,
             pet_window_set_hit,
             pet_window_show_main,
@@ -1205,13 +1208,237 @@ async fn pet_window_hide(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn pet_window_move(app: tauri::AppHandle, x: f64, y: f64) -> Result<(), String> {
+async fn pet_window_move(
+    app: tauri::AppHandle,
+    x: f64,
+    y: f64,
+    generation: Option<u64>,
+) -> Result<(), String> {
+    let _move_guard = PET_MOVE_LOCK
+        .lock()
+        .map_err(|_| "桌宠位置同步锁不可用".to_string())?;
+    if generation.is_some_and(|value| value < PET_MOVE_GENERATION.load(std::sync::atomic::Ordering::SeqCst)) {
+        return Ok(());
+    }
     if let Some(window) = app.get_webview_window("pet") {
         window
             .set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)))
             .map_err(|e| format!("桌宠窗口移动失败：{e}"))?;
     }
     Ok(())
+}
+
+/// 把独立桌宠的拖动交给外壳自管的光标跟随线程。不用 Windows 的原生模态拖动
+/// （window.start_dragging → WM_NCLBUTTONDOWN 循环）：那个循环会把窗口钳在
+/// 任务栏工作区内——桌宠贴右/下边缘停在任务栏上方之外时，任何一次真实拖动
+/// （包括点击时几像素的指针抖动越过阈值）都会把窗口当场拽回工作区，这就是
+/// 「拖到屏幕边缘后点击偶尔弹回去」的来源。线程每几毫秒读一次全局光标
+/// （GetCursorPos 不走 WebView 指针事件，拖出窗口也不断线），按按下偏移用
+/// 物理坐标直移窗口，全程只有整屏钳制、没有工作区钳制；左键释放仍由全局
+/// 钩子记录（pet_window_drag_released 消费），线程再用 GetAsyncKeyState 兜底
+/// ——释放早于拖动激活时钩子收不到 WM_LBUTTONUP，没有兜底拖动会永久挂着。
+#[tauri::command]
+async fn pet_window_start_dragging(
+    app: tauri::AppHandle,
+    generation: Option<u64>,
+) -> Result<u64, String> {
+    let (previous_generation, next_generation) = {
+        let _move_guard = PET_MOVE_LOCK
+            .lock()
+            .map_err(|_| "桌宠位置同步锁不可用".to_string())?;
+        let current = PET_MOVE_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+        let next = generation
+            .unwrap_or(current.saturating_add(1))
+            .max(current.saturating_add(1));
+        PET_MOVE_GENERATION.store(next, std::sync::atomic::Ordering::SeqCst);
+        (current, next)
+    };
+    PET_DRAG_RELEASED.store(false, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut point) = PET_DRAG_RELEASE_POINT.lock() {
+        *point = None;
+    }
+    let window = match app.get_webview_window("pet") {
+        Some(window) => window,
+        None => {
+            PET_MOVE_GENERATION.store(previous_generation, std::sync::atomic::Ordering::SeqCst);
+            return Err("桌宠窗口不存在".to_string());
+        }
+    };
+    // 记录按下时光标到窗口左上角的物理偏移：拖动全程与释放定位都按
+    // 「光标 - 偏移」算，窗口位置与光标始终同源。
+    let position = match window.outer_position() {
+        Ok(position) => position,
+        Err(error) => {
+            PET_MOVE_GENERATION.store(previous_generation, std::sync::atomic::Ordering::SeqCst);
+            return Err(format!("读取桌宠窗口位置失败：{error}"));
+        }
+    };
+    let mut cursor = PetPoint { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut cursor) } == 0 {
+        PET_NATIVE_DRAG_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+        PET_MOVE_GENERATION.store(previous_generation, std::sync::atomic::Ordering::SeqCst);
+        return Err("读取鼠标位置失败".to_string());
+    }
+    if let Ok(mut origin) = PET_DRAG_ORIGIN.lock() {
+        *origin = Some(PetDragOrigin {
+            offset_x: cursor.x.saturating_sub(position.x),
+            offset_y: cursor.y.saturating_sub(position.y),
+        });
+    }
+    // 纪元随每次启动拖动推进：上一轮可能还挂着的线程发现纪元变了就退位，
+    // 不会拿着新一轮的偏移继续搬窗口。
+    PET_DRAG_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    PET_NATIVE_DRAG_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+    spawn_pet_drag_cursor_thread(app, PET_DRAG_EPOCH.load(std::sync::atomic::Ordering::SeqCst));
+    Ok(next_generation)
+}
+
+/// 拖动跟随线程：轮询全局光标，按「光标 - 按下偏移」直移窗口（物理坐标、
+/// 只钳整屏）。钩子记到左键释放（PET_DRAG_RELEASED）就退位，最终定位交给
+/// pet_window_drag_released；线程自己发现左键已抬起时补记释放点后退出。
+fn spawn_pet_drag_cursor_thread(app: tauri::AppHandle, epoch: u64) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        let mut last_cursor: Option<(i32, i32)> = None;
+        loop {
+            // 新一轮拖动开始（纪元已推进）/ 钩子已记到释放 / 超时兜底：退位。
+            if PET_DRAG_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch
+                || PET_DRAG_RELEASED.load(std::sync::atomic::Ordering::SeqCst)
+                || started.elapsed() > std::time::Duration::from_secs(30)
+            {
+                return;
+            }
+            let mut cursor = PetPoint { x: 0, y: 0 };
+            if unsafe { GetCursorPos(&mut cursor) } == 0 {
+                return;
+            }
+            // 左键已抬起但钩子没记到（释放早于拖动激活、钩子被系统摘除）：
+            // 自己补记释放点并置位释放信号，拖动才不会永久挂着不收尾。
+            if unsafe { GetAsyncKeyState(VK_LBUTTON) } as u16 & 0x8000 == 0 {
+                if let Ok(mut point) = PET_DRAG_RELEASE_POINT.lock() {
+                    if point.is_none() {
+                        *point = Some((cursor.x, cursor.y));
+                    }
+                }
+                PET_NATIVE_DRAG_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+                PET_DRAG_RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
+                return;
+            }
+            if last_cursor == Some((cursor.x, cursor.y)) {
+                std::thread::sleep(std::time::Duration::from_millis(4));
+                continue;
+            }
+            last_cursor = Some((cursor.x, cursor.y));
+            // 落手前再查一次释放：钩子可能刚好记到了，最终定位让给释放命令。
+            if PET_DRAG_RELEASED.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let Some(origin) = PET_DRAG_ORIGIN.lock().ok().and_then(|guard| *guard) else {
+                return;
+            };
+            let Some(window) = app.get_webview_window("pet") else {
+                return;
+            };
+            if let (Some(monitor), Ok(window_size)) =
+                (pet_monitor_at_cursor(&app, cursor.x, cursor.y, &window), window.outer_size())
+            {
+                let target =
+                    pet_clamped_drag_target(&monitor, window_size, cursor.x, cursor.y, origin);
+                let _ = window.set_position(tauri::Position::Physical(target));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+    });
+}
+
+/// 返回桌宠窗口的逻辑坐标。Tauri 的窗口位置是物理像素，设置与前端活动边界使用 DIP。
+#[tauri::command]
+async fn pet_window_position(app: tauri::AppHandle) -> Result<(f64, f64), String> {
+    let window = app
+        .get_webview_window("pet")
+        .ok_or_else(|| "桌宠窗口不存在".to_string())?;
+    let scale = window
+        .scale_factor()
+        .map_err(|e| format!("读取桌宠缩放比例失败：{e}"))?;
+    let position = window
+        .outer_position()
+        .map_err(|e| format!("读取桌宠窗口位置失败：{e}"))?;
+    Ok((position.x as f64 / scale, position.y as f64 / scale))
+}
+
+/// 光标所在的显示器；找不到（跨屏边界瞬间）回退窗口当前显示器。
+fn pet_monitor_at_cursor(
+    app: &tauri::AppHandle,
+    cursor_x: i32,
+    cursor_y: i32,
+    window: &tauri::WebviewWindow,
+) -> Option<tauri::Monitor> {
+    app.available_monitors().ok().and_then(|monitors| {
+        monitors.into_iter().find(|monitor| {
+            let position = monitor.position();
+            let size = monitor.size();
+            cursor_x >= position.x
+                && cursor_y >= position.y
+                && cursor_x < position.x.saturating_add(size.width as i32)
+                && cursor_y < position.y.saturating_add(size.height as i32)
+        })
+    }).or_else(|| window.current_monitor().ok().flatten())
+}
+
+/// 「光标 - 按下偏移」的目标位置钳进显示器整屏范围（物理像素）：允许贴
+/// 任务栏覆盖的边缘，不允许出屏。物理坐标绕开工作区钳制——桌宠能贴边
+/// 停在任务栏上方之外靠的就是它。
+fn pet_clamped_drag_target(
+    monitor: &tauri::Monitor,
+    window_size: tauri::PhysicalSize<u32>,
+    cursor_x: i32,
+    cursor_y: i32,
+    origin: PetDragOrigin,
+) -> tauri::PhysicalPosition<i32> {
+    let bounds = monitor.position();
+    let bounds_size = monitor.size();
+    let max_x = bounds
+        .x
+        .saturating_add(bounds_size.width.saturating_sub(window_size.width) as i32);
+    let max_y = bounds
+        .y
+        .saturating_add(bounds_size.height.saturating_sub(window_size.height) as i32);
+    tauri::PhysicalPosition::new(
+        cursor_x.saturating_sub(origin.offset_x).clamp(bounds.x, max_x),
+        cursor_y.saturating_sub(origin.offset_y).clamp(bounds.y, max_y),
+    )
+}
+
+/// 左键释放的最终定位：按释放时全局光标和按下偏移算「光标 - 偏移」，
+/// 钳进整屏后用物理坐标落位。释放点通常由全局鼠标钩子记录（覆盖 WebView
+/// 收不到 pointerup 的情况），拖动线程的 GetAsyncKeyState 兜底也会补记。
+#[tauri::command]
+async fn pet_window_drag_released(
+    app: tauri::AppHandle,
+) -> Result<(bool, Option<(f64, f64)>), String> {
+    if !PET_DRAG_RELEASED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return Ok((false, None));
+    }
+    let point = PET_DRAG_RELEASE_POINT.lock().ok().and_then(|mut value| value.take());
+    let origin = PET_DRAG_ORIGIN.lock().ok().and_then(|mut value| value.take());
+    let mut logical_position = None;
+    if let (Some((cursor_x, cursor_y)), Some(origin), Some(window)) = (
+        point,
+        origin,
+        app.get_webview_window("pet"),
+    ) {
+        let monitor = pet_monitor_at_cursor(&app, cursor_x, cursor_y, &window);
+        if let (Some(monitor), Ok(window_size)) = (monitor, window.outer_size()) {
+            let target = pet_clamped_drag_target(&monitor, window_size, cursor_x, cursor_y, origin);
+            let scale = monitor.scale_factor().max(1.0);
+            logical_position = Some((target.x as f64 / scale, target.y as f64 / scale));
+            // PhysicalPosition 绕过工作区限制，允许桌宠贴到任务栏覆盖的屏幕边缘。
+            if let Err(error) = window.set_position(tauri::Position::Physical(target)) {
+                eprintln!("[pet] 桌宠释放定位失败，将由前端按整屏边界收尾：{error}");
+            }
+        }
+    }
+    Ok((true, logical_position))
 }
 
 #[tauri::command]
@@ -1258,6 +1485,8 @@ async fn pet_window_show_main(app: tauri::AppHandle) -> Result<(), String> {
 
 const WH_MOUSE_LL: i32 = 14;
 const WM_MOUSEMOVE: usize = 0x0200;
+const WM_LBUTTONUP: usize = 0x0202;
+const VK_LBUTTON: i32 = 0x01;
 
 #[repr(C)]
 struct PetMsg {
@@ -1280,6 +1509,12 @@ struct MsllHookStruct {
     extra_info: usize,
 }
 
+#[repr(C)]
+struct PetPoint {
+    x: i32,
+    y: i32,
+}
+
 /// 角色头顶占窗口宽的比例（命中区 = 窗口内、该比例以下）。由前端按形象几何上报。
 static PET_HIT_TOP: Mutex<f64> = Mutex::new(0.0);
 /// 拖拽中 = true：钩子不介入，窗口保持可交互（否则指针拖出包围盒的一瞬窗口会失焦断拖）。
@@ -1291,6 +1526,25 @@ static PET_WANT_IGNORE: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI
 static PET_HOOK_APP: Mutex<Option<tauri::AppHandle>> = Mutex::new(None);
 static PET_HOOK_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PET_HOOK_HWND: Mutex<isize> = Mutex::new(0);
+/// 原生拖动释放时 WebView 可能收不到 pointerup，用钩子把它转成可轮询的信号。
+static PET_DRAG_RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PET_NATIVE_DRAG_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 拖动代际与窗口移动共享锁：拒绝拖动启动前已经发出的延迟位置命令。
+static PET_MOVE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 拖动跟随线程的纪元：每次启动拖动 +1。线程持有自己的纪元，发现不一致
+/// （新一轮拖动已开始）就退位，防止旧线程拿新一轮的偏移继续搬窗口。
+static PET_DRAG_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PET_MOVE_LOCK: Mutex<()> = Mutex::new(());
+/// 原生拖动开始时光标相对窗口左上角的物理偏移。
+static PET_DRAG_ORIGIN: Mutex<Option<PetDragOrigin>> = Mutex::new(None);
+/// 全局鼠标钩子捕获的左键释放点（物理屏幕坐标）。
+static PET_DRAG_RELEASE_POINT: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+struct PetDragOrigin {
+    offset_x: i32,
+    offset_y: i32,
+}
 
 #[link(name = "user32")]
 extern "system" {
@@ -1299,6 +1553,8 @@ extern "system" {
     fn CallNextHookEx(hhk: isize, ncode: i32, wparam: usize, lparam: isize) -> isize;
     fn GetMessageW(msg: *mut PetMsg, hwnd: isize, min: u32, max: u32) -> i32;
     fn GetWindowRect(hwnd: isize, rect: *mut PetRect) -> i32;
+    fn GetCursorPos(point: *mut PetPoint) -> i32;
+    fn GetAsyncKeyState(vkey: i32) -> i16;
 }
 
 #[repr(C)]
@@ -1324,6 +1580,20 @@ static PET_HOOK_LAST_WANT: std::sync::atomic::AtomicI8 = std::sync::atomic::Atom
 unsafe extern "system" fn pet_mouse_hook(ncode: i32, wparam: usize, lparam: isize) -> isize {
     if !PET_HOOK_SEEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
         pet_hook_log("钩子首次回调触发");
+    }
+    if ncode >= 0 && wparam == WM_LBUTTONUP {
+        if PET_NATIVE_DRAG_ACTIVE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let point = if lparam != 0 {
+                let hs = lparam as *const MsllHookStruct;
+                Some(((*hs).ptx, (*hs).pty))
+            } else {
+                None
+            };
+            if let Ok(mut release) = PET_DRAG_RELEASE_POINT.lock() {
+                *release = point;
+            }
+            PET_DRAG_RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
     if ncode >= 0 && wparam == WM_MOUSEMOVE {
         let hs = lparam as *const MsllHookStruct;
@@ -1529,5 +1799,3 @@ fn prefs_from_json(value: &serde_json::Value) -> (bool, bool) {
     // 两个缺省都跟 src/core/desktop-prefs.ts 的 DEFAULTS 对齐（用户拍的：默认都不开）。
     (flag("AUTOSTART", false), flag("TRAY", false))
 }
-
-

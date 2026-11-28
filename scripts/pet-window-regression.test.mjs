@@ -19,6 +19,65 @@ const petSection = readFileSync("frontend/src/features/settings/PetSection.tsx",
 const petCss = readFileSync("frontend/src/styles/pet.css", "utf8");
 const petShell = readFileSync("src-tauri/src/lib.rs", "utf8");
 
+// ── 独立窗活动边界：使用整块屏幕，而不是被任务栏缩短的工作区 ──
+assert(petView.includes("const screenWidth = window.screen?.width"), "桌宠横向活动范围应覆盖完整屏幕宽度");
+assert(petView.includes("const screenHeight = window.screen?.height"), "桌宠纵向活动范围应覆盖完整屏幕高度");
+assert(!petView.includes("window.screen?.availWidth"), "右侧任务栏不应缩短桌宠的横向活动范围");
+assert(!petView.includes("window.screen?.availHeight"), "底部任务栏不应缩短桌宠的纵向活动范围");
+assert(petView.includes("e.screenX - d.startScreenX"), "独立桌宠拖拽应使用屏幕坐标差，不能从异步窗口位置反推指针位置");
+assert(petView.includes("e.screenY - d.startScreenY"), "独立桌宠纵向拖拽应使用屏幕坐标差");
+assert(!petView.includes("posRef.current.x + e.clientX"), "独立桌宠拖拽不能把窗口位置与窗口内指针坐标相加");
+assert(petView.includes("startPetDragging()"), "独立桌宠越过拖动阈值后应交给原生窗口拖动");
+assert(petView.includes("finishNativeDrag"), "独立桌宠原生拖动必须有统一收尾路径");
+assert(petView.includes("getPetWindowPosition()"), "原生拖动结束必须读取窗口实际位置，而不是相信最后一帧页面坐标");
+assert(petView.includes("takePetDragRelease()"), "原生拖动必须轮询全局左键释放信号，覆盖 WebView 收不到 pointerup");
+assert(petView.includes("finishNativeDrag(position)"), "原生释放确认应把 Rust 返回的最终坐标传给收尾逻辑");
+assert(petView.includes("releasedPosition: { x: number; y: number } | null"), "原生拖动收尾应接收释放时最终坐标");
+assert(petView.includes("const applyLocalPos = useCallback"), "原生释放收尾应有只同步页面状态的位置出口");
+const finishStart = petView.indexOf("const finishNativeDrag = useCallback");
+const finishEnd = petView.indexOf("// Windows 的原生拖动循环", finishStart);
+assert(finishStart >= 0 && finishEnd > finishStart, "原生拖动收尾代码块应存在");
+assert(!petView.slice(finishStart, finishEnd).includes("applyPos(next)"), "释放后不得再次用逻辑坐标移动原生窗口，避免回到工作区边界");
+assert(petView.slice(finishStart, finishEnd).includes("applyLocalPos(next)"), "释放后应只更新页面位置状态并保存最终坐标");
+assert(petWindow.includes('"pet_window_start_dragging"'), "pet-window 应暴露原生拖动命令");
+assert(petWindow.includes("requestedGeneration"), "原生拖动启动应切换窗口移动代际");
+assert(petView.includes("getPetWindowMoveGeneration()"), "桌宠位置移动应携带当前窗口移动代际");
+assert(petShell.includes("PET_MOVE_GENERATION"), "Rust 应记录桌宠窗口移动代际");
+assert(petShell.includes("generation: Option<u64>"), "Rust 位置命令应接收移动代际");
+assert(petShell.includes("value < PET_MOVE_GENERATION.load"), "Rust 应丢弃拖动前迟到的旧位置命令");
+assert(petWindow.includes('invoke<[number, number]>("pet_window_position"'), "pet-window 应暴露原生位置读取命令");
+assert(petWindow.includes('invoke<unknown>("pet_window_drag_released"'), "pet-window 应暴露原生拖动释放查询命令");
+assert(petWindow.includes("旧壳只返回 boolean"), "释放查询应兼容旧壳的 boolean 返回值");
+assert(petWindow.includes("position: { x: point[0], y: point[1] }"), "释放查询应解析新壳返回的最终坐标");
+assert(petShell.includes("PET_DRAG_RELEASE_POINT"), "原生拖动必须记录释放时的全局鼠标坐标");
+assert(petShell.includes("PhysicalPosition::new"), "原生拖动释放必须用物理坐标重新定位窗口，绕过工作区限制");
+assert(petShell.includes("cursor_x.saturating_sub(origin.offset_x)"), "原生拖动释放定位必须保留按下时的光标偏移");
+
+// ── 拖动禁止走 Windows 原生模态循环（点击弹回的根因）──
+// start_dragging 进入的 WM_NCLBUTTONDOWN 模态循环会把窗口钳在任务栏工作区内：
+// 桌宠贴右/下边缘停在任务栏上方之外时，点击的指针抖动越过阈值就会触发拖动、
+// 窗口当场被拽回工作区——这就是「拖到边缘后点击偶尔弹回去」。改由光标跟随
+// 线程（GetCursorPos + 物理坐标直移，只钳整屏）后全程无工作区钳制，拖动中
+// 就能贴着任务栏走，不再有「拖动时被钳住、松手弹到位」的两段式跳变。
+assert(
+  !petShell.includes("window.start_dragging()"),
+  "独立桌宠不得交给 Windows 原生模态拖动：模态循环把窗口钳回工作区，"
+    + "贴边停在任务栏上方之外时点击抖动过阈值就会把桌宠拽回去（点击弹回的根因）",
+);
+assert(
+  petShell.includes("spawn_pet_drag_cursor_thread"),
+  "独立桌宠拖动应由外壳的光标跟随线程驱动（GetCursorPos 轮询 + 物理坐标直移）",
+);
+assert(
+  petShell.includes("GetAsyncKeyState"),
+  "拖动跟随线程必须用 GetAsyncKeyState 兜底左键已抬起：释放早于拖动激活时"
+    + "钩子收不到 WM_LBUTTONUP，没有兜底拖动会永久挂着不收尾",
+);
+assert(
+  petShell.includes("PET_DRAG_EPOCH"),
+  "拖动跟随线程要按纪元退位：新一轮拖动开始后旧线程不得继续搬窗口",
+);
+
 // ── 和解函数：四路信号的唯一汇合点 ──
 const reconcileStart = petView.indexOf("const reconcileFromServer = useCallback");
 assert(reconcileStart >= 0, "PetView 应有 reconcileFromServer 和解函数");
@@ -75,6 +134,29 @@ assert(
 // ── 气泡防硬切：长预览收省略号，不在窗口边切半个字形 ──
 assert(petCss.includes("text-overflow: ellipsis"), "pet-bubble 应有 text-overflow: ellipsis");
 assert(petCss.includes("overflow: hidden"), "pet-bubble 应有 overflow: hidden 配合省略号");
+
+// ── 独立窗按 WebView 实际 CSS 视口适配 ──
+// Windows 高缩放/旧窗口状态下，Tauri 几何和 WebView CSS 视口可能暂时不同。
+// 角色、命中区和气泡须共用受限体型；内嵌桌宠继续使用设置体型。
+assert(petView.includes('"--pet-preferred-size": `${settings.size}px`'), "桌宠应把设置体型作为首选体型");
+assert(petView.includes('"--pet-height-ratio": String(PET_HEIGHT_RATIO)'), "独立窗缩放应使用桌宠实际高宽比");
+assert(petView.includes('inline ? " is-inline" : " is-window"'), "独立桌面窗应使用独立适配样式");
+assert(
+  !petView.includes("top: Math.max(160, Math.round(settings.size * PET_HEIGHT_RATIO / 2))"),
+  "独立窗菜单应相对扩展后的窗口居中，不得用原桌宠体型算菜单位置",
+);
+assert(petCss.includes(".pet-menu {\n  position: absolute;\n  left: 50%;\n  top: 50%"), "独立窗菜单应相对窗口视口居中");
+assert(
+  petCss.includes("--pet-size: min(var(--pet-preferred-size), 100vw, calc(100vh / var(--pet-height-ratio)))"),
+  "独立窗体型必须同时按实际视口宽高收缩，不能把角色绘制到 WebView 边界之外",
+);
+assert(petCss.includes(".pet-root.is-window .pet-stage"), "独立窗动作舞台应按适配后的体型定位");
+assert(petCss.includes(".pet-root.is-window .pet-hit"), "独立窗命中区应随适配后的角色收缩");
+assert(
+  petCss.includes("top: max(0px, calc(var(--pet-box-height) - var(--pet-size) * var(--pet-bubble-bottom) - var(--pet-bubble-height)))"),
+  "独立窗气泡必须限制在窗口内，避免短视口裁掉整行文字",
+);
+assert(!petCss.includes(".pet-root.is-inline {\n  --pet-size: min("), "独立窗缩放不应改变内嵌桌宠体型");
 
 // ── 壳层 show 复用旧窗路径必须无条件 nudge ──
 // hide→show 后 WebView2 合成错位（角色被裁边、像「显示不全」），而 set_size/set_position

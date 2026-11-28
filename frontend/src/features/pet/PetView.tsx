@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties, type Keyb
 import { createPortal } from "react-dom";
 import { chatApi, settingsApi } from "../../api";
 import type { PetSettings } from "../../types";
-import { hidePetWindow, isPetRuntime, movePetWindow, openAssistantInMainWindow, resizePetWindow, setPetAlwaysOnTop, setPetHit, showMainWindow } from "../../lib/pet-window";
+import { getPetWindowMoveGeneration, getPetWindowPosition, hidePetWindow, isPetRuntime, movePetWindow, openAssistantInMainWindow, resizePetWindow, setPetAlwaysOnTop, setPetHit, showMainWindow, startPetDragging, takePetDragRelease } from "../../lib/pet-window";
 import { PET_BUBBLE_BOTTOM, PET_CHAR_TOP, PET_DEFAULT_SKIN, PET_HEIGHT_RATIO, PET_VIDEO_STYLE, animLabel, animUrl, pick, skinOf } from "./petAssets";
 import { createSquashDriver, landingSquash } from "./motion";
 import { emitPetSettingsChanged } from "./petEvents";
@@ -21,8 +21,10 @@ type DragState = {
   startY: number;
   startClientX: number;
   startClientY: number;
-  lastClientX: number;
-  lastClientY: number;
+  startScreenX: number;
+  startScreenY: number;
+  lastPointerX: number;
+  lastPointerY: number;
   lastTime: number;
   vx: number;
   vy: number;
@@ -61,14 +63,13 @@ const ANIM_CATS: ReadonlyArray<{ label: string; pool: readonly string[] }> = [
 ];
 
 function screenSize(): Bounds {
-  // WebView2 的 screen.availWidth/Height 已经是逻辑像素（DIP，2560@1.5x 屏实测 = 1707），
-  // 与 Tauri 的 LogicalPosition 同单位，不要再除 devicePixelRatio——除一次就把屏幕算小 1.5 倍，
-  // 钳制窗口全跑偏（桌宠会飞到左上角、位置保存也错）。
-  const availWidth = window.screen?.availWidth;
-  const availHeight = window.screen?.availHeight;
+  // screen.width/height 是逻辑像素（DIP），与指针 client 坐标和 Tauri LogicalPosition 同单位。
+  // availWidth/Height 会扣掉任务栏等工作区，导致右侧任务栏把桌宠活动范围截短。
+  const screenWidth = window.screen?.width;
+  const screenHeight = window.screen?.height;
   return {
-    width: availWidth || window.innerWidth || 1920,
-    height: availHeight || window.innerHeight || 1080,
+    width: screenWidth || window.innerWidth || 1920,
+    height: screenHeight || window.innerHeight || 1080,
   };
 }
 
@@ -131,6 +132,8 @@ export default function PetView({ variant = "window", externalSettings }: {
   const dragPoseRef = useRef(false);
   const posRef = useRef({ x: 0, y: 0 });
   const dragRef = useRef<DragState | null>(null);
+  const nativeDragRef = useRef(false);
+  const nativeDragPollRef = useRef<number | null>(null);
   const animRef = useRef<number | null>(null);
   const flingRef = useRef<number | null>(null);
   const velocityRef = useRef({ vx: 0, vy: 0 });
@@ -169,8 +172,14 @@ export default function PetView({ variant = "window", externalSettings }: {
   const applyPos = useCallback((next: { x: number; y: number }): void => {
     posRef.current = next;
     setPos(next);
-    if (!inline) void movePetWindow(next.x, next.y);
+    if (!inline) void movePetWindow(next.x, next.y, getPetWindowMoveGeneration());
   }, [inline]);
+
+  /** 只同步页面状态；原生释放已经由 Rust 完成唯一一次窗口定位，不能再发逻辑坐标移动。 */
+  const applyLocalPos = useCallback((next: { x: number; y: number }): void => {
+    posRef.current = next;
+    setPos(next);
+  }, []);
 
   const say = useCallback((text: string, ms = 2600): void => {
     setBubble(text);
@@ -309,7 +318,11 @@ export default function PetView({ variant = "window", externalSettings }: {
       settingsRef.current = pet;
       document.body.dataset.pet = "1";
       const petHeight = Math.round(pet.size * PET_HEIGHT_RATIO);
-      void resizePetWindow(pet.size, petHeight);
+      // 旧安装壳的 Rust 端没有「+1 再回目标值」的强制重合成（同值 set_size 是
+      // no-op，逼不出 WM_SIZE），启动偶发错位帧页面侧感知不到也无法自愈——
+      // 页面就绪后自己先 +1 再回目标值兜住旧壳；新壳重复一次无害（仅启动两发）。
+      void resizePetWindow(pet.size + 1, petHeight + 1)
+        .then(() => resizePetWindow(pet.size, petHeight));
       void setPetAlwaysOnTop(pet.alwaysOnTop);
       const start = typeof pet.x === "number" && typeof pet.y === "number"
         ? { x: pet.x, y: pet.y }
@@ -551,7 +564,7 @@ export default function PetView({ variant = "window", externalSettings }: {
         posRef.current = clamped;
         setPos(clamped);
         void resizePetWindow(pet.size, Math.round(pet.size * PET_HEIGHT_RATIO));
-        void movePetWindow(clamped.x, clamped.y);
+        void movePetWindow(clamped.x, clamped.y, getPetWindowMoveGeneration());
       }
       pushHitRect(false);
     }
@@ -579,7 +592,7 @@ export default function PetView({ variant = "window", externalSettings }: {
           const pet = settingsRef.current;
           if (pet) {
             void resizePetWindow(pet.size, Math.round(pet.size * PET_HEIGHT_RATIO));
-            void movePetWindow(posRef.current.x, posRef.current.y);
+            void movePetWindow(posRef.current.x, posRef.current.y, getPetWindowMoveGeneration());
           }
           pushHitRect(false);
         }
@@ -785,8 +798,67 @@ export default function PetView({ variant = "window", externalSettings }: {
     flingRef.current = requestAnimationFrame(step);
   };
 
+  const stopNativeDragPoll = useCallback((): void => {
+    if (nativeDragPollRef.current !== null) window.clearInterval(nativeDragPollRef.current);
+    nativeDragPollRef.current = null;
+  }, []);
+
+  /** 原生拖动结束后按释放坐标收尾；旧壳没有坐标时再读取窗口位置。 */
+  const finishNativeDrag = useCallback((releasedPosition: { x: number; y: number } | null = null): void => {
+    const d = dragRef.current;
+    if (!d || !nativeDragRef.current) return;
+    nativeDragRef.current = false;
+    stopNativeDragPoll();
+    dragRef.current = null;
+    setDragging(false);
+    dragPoseRef.current = false;
+    pushHitRect(false);
+    const pet = settingsRef.current;
+    if (!pet) return;
+    const commit = (actual: { x: number; y: number } | null): void => {
+      const point = actual ?? posRef.current;
+      const next = clampPosition(point.x, point.y, pet.size, screenSize());
+      applyLocalPos(next);
+      savePosition(next.x, next.y);
+      if (modeRef.current === "sleep") {
+        sleepStepRef.current = "loop";
+        playAnim(skin.sleepLoop, true);
+      } else {
+        settle();
+      }
+    };
+    if (releasedPosition) {
+      commit(releasedPosition);
+    } else {
+      void getPetWindowPosition().then(commit);
+    }
+  }, [applyLocalPos, playAnim, pushHitRect, savePosition, settle, stopNativeDragPoll]);
+
+  // Windows 的原生拖动循环可能吞掉 React pointerup；窗口级监听覆盖能送回 WebView 的情况，
+  // 全局钩子轮询则覆盖系统拖动循环直接结束在窗口外的情况。
+  useEffect(() => {
+    if (inline) return;
+    const onPointerEnd = (): void => {
+      // pointerup 可能先于 Rust 侧全局钩子到达。此时不能直接读取窗口位置：
+      // 原生拖动仍停在工作区边界，提前提交会把释放后的整屏位置弹回旧坐标。
+      if (!nativeDragRef.current) return;
+      void takePetDragRelease().then(({ released, position }) => {
+        if (released) finishNativeDrag(position);
+      });
+    };
+    window.addEventListener("pointerup", onPointerEnd, true);
+    window.addEventListener("pointercancel", onPointerEnd, true);
+    return () => {
+      window.removeEventListener("pointerup", onPointerEnd, true);
+      window.removeEventListener("pointercancel", onPointerEnd, true);
+      stopNativeDragPoll();
+    };
+  }, [finishNativeDrag, inline, stopNativeDragPoll]);
+
   const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>): void => {
     if (e.button !== 0) return;
+    nativeDragRef.current = false;
+    stopNativeDragPoll();
     movedRef.current = false;
     haltGameIfRunning(); // 抓桌宠 = 吃白饭收场
     cancelAnim();
@@ -800,8 +872,10 @@ export default function PetView({ variant = "window", externalSettings }: {
       startY: posRef.current.y,
       startClientX: e.clientX,
       startClientY: e.clientY,
-      lastClientX: e.clientX,
-      lastClientY: e.clientY,
+      startScreenX: e.screenX,
+      startScreenY: e.screenY,
+      lastPointerX: inline ? e.clientX : e.screenX,
+      lastPointerY: inline ? e.clientY : e.screenY,
       lastTime: performance.now(),
       vx: 0,
       vy: 0,
@@ -817,37 +891,74 @@ export default function PetView({ variant = "window", externalSettings }: {
     if (!d) return;
     const now = performance.now();
     const dt = Math.max(1, now - d.lastTime);
-    // 指针坐标换算：独立窗口的 client 是窗口内坐标，加窗口位置才是屏幕坐标；
-    // 内嵌形态的 client 就是视口坐标（元素跟着 transform 走，不影响 client 值），直接用。
-    const screenX = inline ? e.clientX : posRef.current.x + e.clientX;
-    const screenY = inline ? e.clientY : posRef.current.y + e.clientY;
-    const startScreenX = inline ? d.startClientX : d.startX + d.startClientX;
-    const startScreenY = inline ? d.startClientY : d.startY + d.startClientY;
+    // 独立窗口拖拽直接用全局 screen 坐标：窗口由异步 IPC 跟随指针移动时，
+    // client 坐标会随窗口位置变化，用 posRef + client 反推会把 IPC 延迟计入偏移。
+    // 内嵌桌宠仍在同一视口内，以 client 坐标计算位移。
+    const pointerX = inline ? e.clientX : e.screenX;
+    const pointerY = inline ? e.clientY : e.screenY;
+    const deltaX = inline ? e.clientX - d.startClientX : e.screenX - d.startScreenX;
+    const deltaY = inline ? e.clientY - d.startClientY : e.screenY - d.startScreenY;
     const pet = settingsRef.current;
     const size = pet?.size ?? 280;
     const next = clampPosition(
-      d.startX + (screenX - startScreenX),
-      d.startY + (screenY - startScreenY),
+      d.startX + deltaX,
+      d.startY + deltaY,
       size,
       petBounds(),
     );
+    if (!inline && nativeDragRef.current) return;
+    if (!inline && Math.hypot(next.x - d.startX, next.y - d.startY) > 4) {
+      movedRef.current = true;
+      if (!dragPoseRef.current && !videoFailed) {
+        // 拖离原位后换「被拖拽悬空」姿势；单击不动不算拖。
+        dragPoseRef.current = true;
+        playAnim(pick(skin.drag), true);
+      }
+      // 先记住当前指针，再切进原生拖动；旧壳没有该命令时回退到手动路径。
+      d.lastPointerX = pointerX;
+      d.lastPointerY = pointerY;
+      d.lastTime = now;
+      nativeDragRef.current = true;
+      void startPetDragging().then((started) => {
+        if (!started) {
+          nativeDragRef.current = false;
+          // 命令不存在或原生拖动失败：保留旧实现作为兼容回退。
+          if (dragRef.current === d) applyPos(next);
+          return;
+        }
+        if (!nativeDragRef.current || nativeDragPollRef.current !== null) return;
+        nativeDragPollRef.current = window.setInterval(() => {
+          void takePetDragRelease().then(({ released, position }) => {
+            if (released) finishNativeDrag(position);
+          });
+        }, 50);
+      });
+      return;
+    }
     if (Math.hypot(next.x - d.startX, next.y - d.startY) > 4) movedRef.current = true;
     if (movedRef.current && !dragPoseRef.current && !videoFailed) {
       // 拖离原位后换「被拖拽悬空」姿势；单击不动不算拖。
       dragPoseRef.current = true;
       playAnim(pick(skin.drag), true);
     }
-    const newVx = ((e.clientX - d.lastClientX) / dt) * 1000;
-    const newVy = ((e.clientY - d.lastClientY) / dt) * 1000;
+    const newVx = ((pointerX - d.lastPointerX) / dt) * 1000;
+    const newVy = ((pointerY - d.lastPointerY) / dt) * 1000;
     d.vx = d.vx * 0.6 + newVx * 0.4;
     d.vy = d.vy * 0.6 + newVy * 0.4;
-    d.lastClientX = e.clientX;
-    d.lastClientY = e.clientY;
+    d.lastPointerX = pointerX;
+    d.lastPointerY = pointerY;
     d.lastTime = now;
     applyPos(next);
   };
 
   const onPointerUp = (): void => {
+    if (nativeDragRef.current) {
+      // 原生拖动只由全局释放信号收尾，避免与物理窗口重新定位产生竞态。
+      void takePetDragRelease().then(({ released, position }) => {
+        if (released) finishNativeDrag(position);
+      });
+      return;
+    }
     const d = dragRef.current;
     if (!d) return;
     dragRef.current = null;
@@ -1039,10 +1150,11 @@ export default function PetView({ variant = "window", externalSettings }: {
 
   return (
     <div
-      className={"pet-root" + (inline ? " is-inline" : "") + (dragging ? " is-dragging" : "") + (settings.lockPosition ? " is-locked" : "")}
+      className={"pet-root" + (inline ? " is-inline" : " is-window") + (dragging ? " is-dragging" : "") + (settings.lockPosition ? " is-locked" : "")}
       data-state={mode}
       style={{
-        "--pet-size": `${settings.size}px`,
+        "--pet-preferred-size": `${settings.size}px`,
+        "--pet-height-ratio": String(PET_HEIGHT_RATIO),
         "--pet-video-w": String(PET_VIDEO_STYLE.w),
         "--pet-video-left": String(PET_VIDEO_STYLE.left),
         "--pet-video-top": String(PET_VIDEO_STYLE.top),
@@ -1094,7 +1206,6 @@ export default function PetView({ variant = "window", externalSettings }: {
         <div className="pet-menu-backdrop" onClick={closeMenu}
           onContextMenu={(e) => { e.preventDefault(); closeMenu(); }}>
           <div ref={menuRef} className="pet-menu" role="menu" aria-label="桌宠菜单"
-            style={{ left: Math.round(settings.size / 2), top: Math.max(160, Math.round(settings.size * PET_HEIGHT_RATIO / 2)) }}
             onClick={(e) => e.stopPropagation()}>
             {menuItems}
           </div>

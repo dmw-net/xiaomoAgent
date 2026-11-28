@@ -6,6 +6,7 @@ body[data-pet="1"] {
 }
 
 .pet-root {
+  --pet-size: var(--pet-preferred-size);
   position: relative;
   width: 100vw;
   height: 100vh;
@@ -19,6 +20,12 @@ body[data-pet="1"] {
   opacity: var(--pet-opacity, 1);
   user-select: none;
   -webkit-user-select: none;
+}
+
+/* 设定体型可能先于原生窗口生效。用实际视口等比缩小角色；扩窗时仍把角色留在左上角。 */
+.pet-root.is-window {
+  --pet-size: min(var(--pet-preferred-size), 100vw, calc(100vh / var(--pet-height-ratio)));
+  --pet-box-height: calc(var(--pet-size) * var(--pet-height-ratio));
 }
 
 .pet-loading,
@@ -39,6 +46,12 @@ body[data-pet="1"] {
   inset: 0;
   cursor: grab;
   touch-action: none;
+}
+
+.pet-root.is-window .pet-stage {
+  inset: 0 auto auto 0;
+  width: var(--pet-size);
+  height: var(--pet-box-height);
 }
 
 .pet-root.is-dragging .pet-stage {
@@ -184,6 +197,7 @@ body[data-pet="1"] {
 
 
 .pet-bubble {
+  --pet-bubble-line-height: calc(var(--text-sm) * 1.45);
   position: absolute;
   left: 50%;
   bottom: calc(var(--pet-size) * var(--pet-bubble-bottom, 1.0548));
@@ -195,12 +209,20 @@ body[data-pet="1"] {
   color: var(--bubble-theirs-text);
   box-shadow: var(--bubble-shadow);
   font-size: var(--text-sm);
-  line-height: 1.45;
+  line-height: var(--pet-bubble-line-height);
   white-space: nowrap;
   /* 长预览（来消息联动「联系人：预览」）超出窗口宽时收省略号，不在窗口边切半个字形。 */
   overflow: hidden;
   text-overflow: ellipsis;
   animation: petBubbleIn var(--dur-fast) var(--ease-out);
+}
+
+/* 气泡跟随角色盒；头顶空位较小时优先保留完整气泡。 */
+.pet-root.is-window .pet-bubble {
+  --pet-bubble-height: calc(var(--pet-bubble-line-height) + 2 * var(--space-2));
+  left: calc(var(--pet-size) / 2);
+  top: max(0px, calc(var(--pet-box-height) - var(--pet-size) * var(--pet-bubble-bottom) - var(--pet-bubble-height)));
+  bottom: auto;
 }
 
 .pet-menu-backdrop {
@@ -318,6 +340,17 @@ body[data-pet="1"] {
 .pet-hit:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 4px;
+}
+
+.pet-root.is-window .pet-hit {
+  right: auto;
+  bottom: auto;
+  width: var(--pet-size);
+  height: calc(var(--pet-box-height) - var(--pet-size) * var(--pet-char-top));
+}
+
+.pet-root.is-window .pet-hit:focus-visible {
+  outline-offset: -2px;
 }
 
 /* 内嵌菜单：背板 portal 到 body 盖满视口，菜单卡片悬在角色中心。 */

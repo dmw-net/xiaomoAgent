@@ -4,6 +4,10 @@
 
 import { invoke } from "@tauri-apps/api/core";
 
+// A drag advances the movement generation so delayed IPC moves from before that
+// drag cannot overwrite its final native position.
+let petMoveGeneration = Date.now();
+
 export const isPetRuntime = (): boolean => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 export type PetWindowOptions = {
@@ -83,13 +87,75 @@ export async function hidePetWindow(): Promise<boolean> {
   }
 }
 
-export async function movePetWindow(x: number, y: number): Promise<boolean> {
+export async function movePetWindow(x: number, y: number, generation?: number): Promise<boolean> {
   if (!isPetRuntime()) return false;
   try {
-    await invoke("pet_window_move", { x, y });
+    await invoke("pet_window_move", generation === undefined ? { x, y } : { x, y, generation });
     return true;
   } catch {
     return false;
+  }
+}
+
+export function getPetWindowMoveGeneration(): number {
+  return petMoveGeneration;
+}
+
+/** 交给操作系统拖动无边框桌宠窗口，鼠标离开 WebView 后仍能继续跟手。 */
+export async function startPetDragging(): Promise<boolean> {
+  if (!isPetRuntime()) return false;
+  const requestedGeneration = petMoveGeneration + 1;
+  try {
+    const generation = await invoke<number | null>("pet_window_start_dragging", {
+      generation: requestedGeneration,
+    });
+    petMoveGeneration = typeof generation === "number" ? generation : requestedGeneration;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 读取原生窗口最终位置，返回与设置相同的逻辑像素坐标。 */
+export async function getPetWindowPosition(): Promise<{ x: number; y: number } | null> {
+  if (!isPetRuntime()) return null;
+  try {
+    const [x, y] = await invoke<[number, number]>("pet_window_position");
+    return { x, y };
+  } catch {
+    return null;
+  }
+}
+
+export type PetDragRelease = {
+  released: boolean;
+  /** Rust 已按释放时全局光标和按下偏移算出的最终逻辑坐标；旧壳返回 null。 */
+  position: { x: number; y: number } | null;
+};
+
+/** 查询全局钩子记录的左键释放，覆盖原生拖动吞掉 WebView pointerup 的情况。 */
+export async function takePetDragRelease(): Promise<PetDragRelease> {
+  const empty: PetDragRelease = { released: false, position: null };
+  if (!isPetRuntime()) return empty;
+  try {
+    const result = await invoke<unknown>("pet_window_drag_released");
+    // 新壳返回 [released, [x, y] | null]；旧壳只返回 boolean。
+    if (typeof result === "boolean") return { released: result, position: null };
+    if (!Array.isArray(result) || typeof result[0] !== "boolean") return empty;
+    const point = result[1];
+    if (
+      Array.isArray(point)
+      && point.length >= 2
+      && typeof point[0] === "number"
+      && Number.isFinite(point[0])
+      && typeof point[1] === "number"
+      && Number.isFinite(point[1])
+    ) {
+      return { released: result[0], position: { x: point[0], y: point[1] } };
+    }
+    return { released: result[0], position: null };
+  } catch {
+    return empty;
   }
 }
 

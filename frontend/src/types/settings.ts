@@ -22,6 +22,20 @@ export type ThinkingParamId = "effort" | "templateKw" | "thinkingType";
 /** 思考开关意图：auto 跟随模型不发送字段 / on 开 / off 关；"" 仅为兼容老配置。 */
 export type ThinkingModeId = "" | "auto" | "on" | "off";
 
+/** 模型列表接口识别到的能力元数据；与用户手动 token 上限分开存。 */
+export type ModelCatalog = {
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  reasoning?: boolean;
+  pricing?: { prompt?: string; completion?: string };
+};
+
+/** `/api/model/ping?want=list` 返回的单个模型候选。 */
+export type ListedModel = {
+  id: string;
+  name?: string;
+} & ModelCatalog;
+
 /** 全局表情使用倾向；off = 整条能力关闭（工具与提示词一起下线）。 */
 export type EmoteFrequency = "off" | "rare" | "normal" | "often";
 
@@ -36,6 +50,8 @@ export type ModelMeta = {
   thinkingMode?: ThinkingModeId;
   maxInputTokens?: number;
   maxOutputTokens?: number;
+  /** 接口识别值；手动字段为空时才用于预算/展示。 */
+  catalog?: ModelCatalog;
 };
 
 export type ModelSettings = {
@@ -141,6 +157,8 @@ export type SettingsSnapshot = {
   activeProfileId: string | null;
   /** 供应商名表 baseUrl → 名字。供应商这一层是按接口地址从 profiles 派生的，没有独立实体。 */
   providerNames?: Record<string, string>;
+  /** 供应商拖拽顺序（baseUrl 列表）。 */
+  providerOrder?: string[];
   hasKey: boolean;
   modelReady: boolean;
   /** 首次设置走完没有（服务端存的一份，桌面与手机打开同一数据不会各弹一次）。 */

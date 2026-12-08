@@ -203,6 +203,7 @@ export function contactModelSettings(contactId: string): ModelSettings | null {
     thinkingMode: profile.thinkingMode ?? "",
     maxInputTokens: profile.maxInputTokens,
     maxOutputTokens: profile.maxOutputTokens,
+    catalog: profile.catalog,
   };
 }
 
@@ -1362,6 +1363,90 @@ export function friendlyModelError(error: unknown, turnId?: string | null): stri
   }
 }
 
+/** 模型列表接口能提供的附加能力元数据。字段都不是 OpenAI 标准，只在服务商返回时保留。 */
+export type ListedModel = {
+  id: string;
+  name?: string;
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  reasoning?: boolean;
+  pricing?: { prompt?: string; completion?: string };
+};
+
+const positiveTokenCount = (value: unknown): number | undefined => {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 && n <= 10_000_000 ? Math.trunc(n) : undefined;
+};
+
+/**
+ * 解析 OpenAI / Google 两种常见的模型列表形状。
+ *
+ * 标准 OpenAI 只保证 id；context_window、max_output_tokens、reasoning、pricing 是聚合器
+ * 常见的扩展字段。这里只保留接口真正给出的值，缺字段时不编造默认能力。
+ */
+export function parseModelList(input: unknown): ListedModel[] {
+  if (input === null || typeof input !== "object" || Array.isArray(input)) return [];
+  const json = input as Record<string, unknown>;
+  const map = new Map<string, ListedModel>();
+
+  const add = (raw: unknown, googleStyle: boolean): void => {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return;
+    const item = raw as Record<string, unknown>;
+    const rawId = googleStyle ? item.name : (item.id ?? item.name);
+    if (typeof rawId !== "string") return;
+    const id = (googleStyle ? rawId.replace(/^models\//, "") : rawId).trim();
+    if (id === "" || map.has(id)) return;
+
+    const displayName = [item.display_name, item.displayName, item.name]
+      .find((value): value is string => typeof value === "string" && value.trim() !== "");
+    const model: ListedModel = { id };
+    if (displayName && displayName.trim() !== id) model.name = displayName.trim();
+
+    const topProvider = item.top_provider !== null && typeof item.top_provider === "object" && !Array.isArray(item.top_provider)
+      ? item.top_provider as Record<string, unknown>
+      : null;
+    const contextWindow = positiveTokenCount(
+      item.context_window ?? item.context_length ?? topProvider?.context_length,
+    );
+    const maxOutputTokens = positiveTokenCount(
+      item.max_output_tokens ?? item.max_completion_tokens ?? topProvider?.max_completion_tokens,
+    );
+    if (contextWindow !== undefined) model.contextWindow = contextWindow;
+    if (maxOutputTokens !== undefined) model.maxOutputTokens = maxOutputTokens;
+    const supportedParameters = Array.isArray(item.supported_parameters) ? item.supported_parameters : [];
+    const explicitlySupportsReasoning = supportedParameters.includes("reasoning")
+      || supportedParameters.includes("reasoning_effort");
+    if (item.reasoning === true || item.reasoning === false) model.reasoning = item.reasoning;
+    else if (explicitlySupportsReasoning) model.reasoning = true;
+    else if (item.reasoning !== null && typeof item.reasoning === "object" && !Array.isArray(item.reasoning)) model.reasoning = true;
+    if (item.pricing !== null && typeof item.pricing === "object" && !Array.isArray(item.pricing)) {
+      const p = item.pricing as Record<string, unknown>;
+      const prompt = typeof p.prompt === "string" ? p.prompt.trim() : "";
+      const completion = typeof p.completion === "string" ? p.completion.trim() : "";
+      if (prompt !== "" || completion !== "") {
+        model.pricing = {
+          ...(prompt !== "" ? { prompt } : {}),
+          ...(completion !== "" ? { completion } : {}),
+        };
+      }
+    }
+    map.set(id, model);
+  };
+
+  if (Array.isArray(json.data)) for (const item of json.data) add(item, false);
+  if (Array.isArray(json.models)) for (const item of json.models) add(item, true);
+  return [...map.values()];
+}
+
+/** 候选端点：先试用户填的 OpenAI 路径，再试 Google 风格；已带 /models 时不再重复拼。 */
+function modelListUrls(baseUrl: string): string[] {
+  const base = baseUrl.trim().replace(/\/+$/, "").replace(/\/chat\/completions$/i, "");
+  if (base === "") return [];
+  if (/\/models$/i.test(base)) return [base];
+  const root = base.replace(/\/v\d+beta$/i, "").replace(/\/v\d+$/i, "");
+  return [...new Set([`${base}/models`, `${root}/v1beta/models`])];
+}
+
 /**
  * 拉取可用模型列表（doctor / 启动自检 / 设置页的"读取模型列表"共用）。
  *
@@ -1371,29 +1456,69 @@ export function friendlyModelError(error: unknown, turnId?: string | null): stri
 export async function listModels(
   timeoutMs = 10_000,
   override?: Partial<ModelSettings>,
-): Promise<{ ok: true; ids: string[]; elapsedMs: number } | { ok: false; error: ModelError }> {
+): Promise<{ ok: true; ids: string[]; models: ListedModel[]; elapsedMs: number } | { ok: false; error: ModelError }> {
   const settings = { ...modelConfig(), ...(override ?? {}) };
-  const url = `${settings.baseUrl.replace(/\/+$/, "")}/models`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const started = Date.now();
+  const failures: string[] = [];
+  let lastError: ModelError | null = null;
   try {
-    const response = await fetch(url, {
-      headers: { authorization: `Bearer ${settings.apiKey}` },
-      signal: controller.signal,
-    });
-    const text = await response.text();
-    const elapsedMs = Date.now() - started;
-    if (!response.ok) {
-      return { ok: false, error: buildHttpError(response.status, text, elapsedMs, url, settings.name) };
+    for (const url of modelListUrls(settings.baseUrl)) {
+      try {
+        const response = await fetch(url, {
+          headers: { authorization: `Bearer ${settings.apiKey}` },
+          signal: controller.signal,
+        });
+        const text = await response.text();
+        const elapsedMs = Date.now() - started;
+        if (!response.ok) {
+          lastError = buildHttpError(response.status, text, elapsedMs, url, settings.name);
+          failures.push(`${url} → HTTP ${response.status}`);
+          continue;
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          failures.push(`${url} → 返回的不是有效 JSON`);
+          continue;
+        }
+        const models = parseModelList(parsed);
+        if (models.length > 0) {
+          return { ok: true, ids: models.map((m) => m.id), models, elapsedMs };
+        }
+        failures.push(`${url} → 返回空的模型列表`);
+      } catch (error) {
+        if (controller.signal.aborted) throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        failures.push(`${url} → ${message}`);
+        lastError = new ModelError({
+          code: looksLikeNetworkError(error) ? "NETWORK" : "UNKNOWN",
+          message: `拉取模型列表失败：${message}`,
+          elapsedMs: Date.now() - started,
+          url,
+          model: settings.name,
+          causeDetail: causeChain(error),
+        });
+      }
     }
-    const parsed = JSON.parse(text) as { data?: Array<{ id?: unknown }> };
-    const ids = (parsed.data ?? [])
-      .map((item) => (typeof item.id === "string" ? item.id : ""))
-      .filter((id) => id !== "");
-    return { ok: true, ids, elapsedMs };
+    const fallbackUrl = modelListUrls(settings.baseUrl)[0] ?? settings.baseUrl;
+    const causeDetail = [lastError?.causeDetail ?? "", ...failures].filter(Boolean).join("\n");
+    const error = new ModelError({
+      code: lastError?.code ?? "UNKNOWN",
+      message: lastError?.message ?? `拉取模型列表失败：${failures.join("；") || "没有可用的模型列表端点"}`,
+      status: lastError?.status ?? null,
+      elapsedMs: lastError?.elapsedMs ?? Date.now() - started,
+      url: lastError?.url ?? fallbackUrl,
+      model: settings.name,
+      bodyExcerpt: lastError?.bodyExcerpt ?? "",
+      causeDetail,
+    });
+    return { ok: false, error };
   } catch (error) {
     const elapsedMs = Date.now() - started;
+    const url = modelListUrls(settings.baseUrl)[0] ?? settings.baseUrl;
     return {
       ok: false,
       error: new ModelError({
@@ -1402,7 +1527,7 @@ export async function listModels(
         elapsedMs,
         url,
         model: settings.name,
-        causeDetail: causeChain(error),
+        causeDetail: [causeChain(error), ...failures].filter(Boolean).join("\n"),
       }),
     };
   } finally {

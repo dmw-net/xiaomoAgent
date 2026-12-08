@@ -276,7 +276,7 @@ function CapCard({ group, form }: { group: CapabilityPresetGroup; form: Settings
   const card = form.saved?.capabilities?.[group.name];
   const names = form.saved?.providerNames ?? {};
   const profiles = card?.profiles ?? [];
-  const groups = groupByProvider(profiles, names);
+  const groups = groupByProvider(profiles, names, form.saved?.providerOrder ?? []);
   const activeId = card?.activeId ?? "";
   const linked = card?.linkedToMain === true;
   const ready = form.saved?.capabilitiesReady?.[group.name] === true;

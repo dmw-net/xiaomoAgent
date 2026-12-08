@@ -3,7 +3,10 @@ import { settingsApi, storageApi } from "../../api";
 import { DATA_WIPED_EVENT, SETTINGS_CHANGED_EVENT } from "../../lib/ui-prefs";
 import { offerToast } from "../../lib/toast";
 import { emitPetSettingsChanged } from "../pet/petEvents";
-import type { EmoteFrequency, ModelCaps, PetSettings, SettingsSnapshot, ThinkingModeId, ThinkingParamId } from "../../types";
+import type {
+  EmoteFrequency, ListedModel, ModelCaps, ModelCatalog, PetSettings, SettingsSnapshot,
+  ThinkingModeId, ThinkingParamId,
+} from "../../types";
 
 type Banner = { kind: string; text: string } | null;
 
@@ -32,6 +35,9 @@ export type ProfileInput = {
   /** token 上限，空串 = 不填。 */
   maxInput: string;
   maxOutput: string;
+  /** 从模型列表接口识别到的元数据；为空时不覆盖用户手动值。 */
+  /** null = 明确清掉旧识别值；undefined = 本次不改。 */
+  catalog?: ModelCatalog | null;
 };
 
 /**
@@ -41,6 +47,8 @@ export type ProfileInput = {
 export const TIMEOUT_MIN_SEC = 1;
 export const TIMEOUT_MAX_SEC = 600;
 export const TIMEOUT_HINT = `超时需要 ${TIMEOUT_MIN_SEC}~${TIMEOUT_MAX_SEC} 之间的整数（秒）`;
+/** 一键测试当前供应商模型时的并发上限：避免一口气打爆本地聚合器。 */
+const TEST_ALL_CONCURRENCY = 4;
 /** 合法时返回整数秒，非法/空返回 null。别拿 0 当哨兵——0 是个会真实出现的坏值。 */
 export const timeoutSecOf = (raw: string): number | null => {
   const t = Number(raw);
@@ -73,7 +81,7 @@ export function useSettingsForm(onChanged: () => void): {
   saveEmoteFrequency: (frequency: EmoteFrequency) => Promise<EmoteFrequency | null>;
   /** 保存桌宠设置；失败已 toast 报因，返回 null。 */
   savePetSettings: (patch: Partial<PetSettings>) => Promise<boolean>;
-  modelList: { show: boolean; ids: string[] };
+  modelList: { show: boolean; models: ListedModel[] };
   /** 危险操作确认弹窗的状态与动作，由 SettingsView 渲染成 <Modal>。 */
   ask: { title: string; note: string; run: () => void } | null;
   askDangerous: (title: string, note: string, run: () => void) => void;
@@ -93,9 +101,17 @@ export function useSettingsForm(onChanged: () => void): {
   /** 保存成功时返回 true；调用方据此决定是否关闭弹窗，失败时保留现场。 */
   saveModelProfile: (input: ProfileInput) => Promise<boolean>;
   applyProfile: (id: string) => void;
-  deleteProfile: (id: string, label: string) => void;
+  deleteProfile: (
+    id: string,
+    label: string,
+    context?: { providerLabel?: string; lastInProvider?: boolean },
+  ) => void;
   testProfile: (id: string) => void;
+  /** 一键测试当前供应商下的全部模型；有界并发，结果仍逐行落到 profileTestResult。 */
+  testProfiles: (ids: string[], providerLabel?: string) => void;
   profileTestResult: Record<string, { kind: "ok" | "bad"; text: string } | undefined>;
+  /** 保存供应商拖拽顺序；后端会回整份快照。 */
+  reorderProviders: (order: string[]) => void;
   setEchoMode: (on: boolean) => void;
   /** 写接口拿回来的新快照直接灌进表单状态。给不经本 hook 的局部动作（供应商层改名/同步）用。 */
   applySnapshot: (d: SettingsSnapshot) => void;
@@ -138,7 +154,7 @@ export function useSettingsForm(onChanged: () => void): {
     pending?.run();
   }, []);
   const cancelAsk = useCallback((): void => { setAsk(null); }, []);
-  const [modelList, setModelList] = useState<{ show: boolean; ids: string[] }>({ show: false, ids: [] });
+  const [modelList, setModelList] = useState<{ show: boolean; models: ListedModel[] }>({ show: false, models: [] });
   const [busy, setBusy] = useState("");
 
   const fill = useCallback((data: SettingsSnapshot): void => {
@@ -203,19 +219,29 @@ export function useSettingsForm(onChanged: () => void): {
   const fetchModelList = (input: { baseUrl: string; key: string }): void => {
     setBusy("list");
     setModelBanner(null);
-    setModelList({ show: false, ids: [] });
+    setModelList({ show: false, models: [] });
     settingsApi.pingModel({ baseUrl: input.baseUrl.trim(), apiKey: input.key.trim(), want: "list" })
       .then((data) => {
         if (!data.modelReady) {
           setModelBanner({ kind: "bad", text: String(data.hint || "还缺接口地址或密钥") });
           return;
         }
-        const list = data.list as { ok?: boolean; ids?: string[]; chatIds?: string[]; elapsedMs?: number; message?: string; code?: string } | undefined;
+        const list = data.list as {
+          ok?: boolean; ids?: string[]; chatIds?: string[]; models?: ListedModel[];
+          elapsedMs?: number; message?: string; code?: string;
+        } | undefined;
         if (list && list.ok) {
           // 全量留下，不截断：清单可搜、限高滚动，三百条也交得下。
-          const ids = list.chatIds && list.chatIds.length ? list.chatIds : list.ids ?? [];
-          setModelList({ show: ids.length > 0, ids });
-          setModelBanner({ kind: "ok", text: `拉到 ${ids.length} 个模型：输入即筛，点一个填上。` });
+          const chatIds = new Set(list.chatIds && list.chatIds.length ? list.chatIds : list.ids ?? []);
+          const all: ListedModel[] = list.models ?? (list.ids ?? []).map((id) => ({ id }));
+          const models = chatIds.size > 0 ? all.filter((model) => chatIds.has(model.id)) : all;
+          const rich = models.filter((model) =>
+            model.contextWindow != null || model.maxOutputTokens != null || model.reasoning === true).length;
+          setModelList({ show: models.length > 0, models });
+          setModelBanner({
+            kind: "ok",
+            text: `拉到 ${models.length} 个模型${rich > 0 ? `，其中 ${rich} 个带能力参数` : ""}：输入即筛，点一个填上。`,
+          });
         } else {
           setModelBanner({ kind: "bad", text: "没拉到清单。这不代表模型不能用——很多服务商不提供这个，直接填模型名再测。" });
         }
@@ -224,7 +250,7 @@ export function useSettingsForm(onChanged: () => void): {
       .finally(() => setBusy(""));
   };
 
-  const resetModelList = (): void => setModelList({ show: false, ids: [] });
+  const resetModelList = (): void => setModelList({ show: false, models: [] });
 
   /** 保存一档模型（id=null 新建；带 id 更新）。密钥留空 = 不动原值。 */
   const saveModelProfile = async (input: ProfileInput): Promise<boolean> => {
@@ -246,6 +272,7 @@ export function useSettingsForm(onChanged: () => void): {
       thinkingMode: input.thinkingMode,
       maxInputTokens: Number(input.maxInput) || 0,
       maxOutputTokens: Number(input.maxOutput) || 0,
+      catalog: input.catalog ?? null,
     };
     const key = input.key.trim();
     if (key !== "") payload.apiKey = key;
@@ -288,8 +315,85 @@ export function useSettingsForm(onChanged: () => void): {
       .finally(() => setBusy(""));
   };
 
-  const deleteProfile = (id: string, label: string): void => {
-    askDangerous(`删除模型「${label}」？`, "正在用的不受影响；指定了这个模型的联系人会改用全局默认。", () => doDeleteProfile(id));
+  const testProfiles = (ids: string[], providerLabel = ""): void => {
+    const unique = [...new Set(ids.filter((id) => id !== ""))];
+    if (unique.length === 0) return;
+    setBusy("test-all");
+    setProfileTestResult((prev) => {
+      const next = { ...prev };
+      for (const id of unique) next[id] = undefined;
+      return next;
+    });
+
+    let passed = 0;
+    let failed = 0;
+    let cursor = 0;
+    const runOne = async (id: string): Promise<void> => {
+      try {
+        const d = await settingsApi.testProfile(id);
+        if (d.pass) passed += 1;
+        else failed += 1;
+        setProfileTestResult((prev) => ({
+          ...prev,
+          [id]: d.pass
+            ? { kind: "ok", text: `连上了${d.elapsedMs != null ? ` · ${d.elapsedMs}ms` : ""}（回了「${(d.text || "").slice(0, 12)}」）` }
+            : { kind: "bad", text: ("连不上：" + (d.error || "失败")).slice(0, 80) },
+        }));
+      } catch (e: unknown) {
+        failed += 1;
+        setProfileTestResult((prev) => ({ ...prev, [id]: { kind: "bad", text: errText(e).slice(0, 80) } }));
+      }
+    };
+    const worker = async (): Promise<void> => {
+      while (cursor < unique.length) {
+        const id = unique[cursor];
+        cursor += 1;
+        if (id !== undefined) await runOne(id);
+      }
+    };
+
+    void (async () => {
+      try {
+        await Promise.all(
+          Array.from({ length: Math.min(TEST_ALL_CONCURRENCY, unique.length) }, () => worker()),
+        );
+        const prefix = providerLabel ? `「${providerLabel}」` : "当前供应商";
+        offerToast(`一键测试完成：${prefix} ${passed} 通过${failed > 0 ? `，${failed} 失败` : ""}`, failed > 0 ? "error" : "ok");
+      } catch (e: unknown) {
+        offerToast("一键测试没跑完：" + errText(e), "error");
+      } finally {
+        setBusy("");
+      }
+    })();
+  };
+
+  const deleteProfile = (
+    id: string,
+    label: string,
+    context?: { providerLabel?: string; lastInProvider?: boolean },
+  ): void => {
+    const provider = context?.providerLabel?.trim() ?? "";
+    const baseNote = "正在用的模型不受影响；指定了这个模型的联系人会改用全局默认。";
+    if (context?.lastInProvider === true) {
+      askDangerous(
+        `删除${provider ? `「${provider}」` : "这个供应商"}下的最后一个模型？`,
+        `这是「${label}」所在的最后一个模型。删除后该供应商会从模型列表消失，接口地址和密钥不再保留。${baseNote}`,
+        () => doDeleteProfile(id),
+      );
+      return;
+    }
+    askDangerous(`删除模型「${label}」？`, baseNote, () => doDeleteProfile(id));
+  };
+
+  const reorderProviders = (order: string[]): void => {
+    setBusy("provider-order");
+    settingsApi.provider({ op: "reorder", order })
+      .then((d) => {
+        fill(d);
+        offerToast(d.note || "供应商顺序已更新", "ok");
+      })
+      .catch((e: unknown) => offerToast("排序没保存成：" + errText(e), "error"))
+      .finally(() => setBusy(""));
   };
 
   const doDeleteProfile = (id: string): void => {
@@ -459,7 +563,9 @@ export function useSettingsForm(onChanged: () => void): {
   return {
     saved, loadErr, busy, reload, modelBanner, setModelBanner, modelList,
     oName, setOName, oImpression, setOImpression, oNotes, setONotes, oGender, setOGender,
-    testModel, fetchModelList, resetModelList, saveModelProfile, applyProfile, deleteProfile, testProfile, profileTestResult, setEchoMode, saveToolLoopTurns, saveEmoteFrequency, savePetSettings,
+    testModel, fetchModelList, resetModelList, saveModelProfile, applyProfile, deleteProfile,
+    testProfile, testProfiles, profileTestResult, reorderProviders, setEchoMode,
+    saveToolLoopTurns, saveEmoteFrequency, savePetSettings,
     ask, askDangerous, acceptAsk, cancelAsk,
     applySnapshot: fill,
     saveOwner, resetAll, factoryResetAll, saveOwnerAvatar,

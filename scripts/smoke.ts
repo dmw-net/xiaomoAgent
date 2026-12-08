@@ -1719,6 +1719,8 @@ try {
   const afterDel = await delRes2.json();
   check("删除档成功", delRes2.status === 200 && afterDel.profiles.length === 1);
   check("删除档不影响当前生效", afterDel.model.name === "agnes-2.5-pro");
+  check("删除供应商最后一个模型时明确提示供应商入口会消失",
+    String(afterDel.note ?? "").includes("供应商入口已从列表移除"), String(afterDel.note ?? ""));
 
   // 收尾：清掉测试档、把当前生效的模型名改回去，别污染后面的断言
   await fetch(`${BASE}/api/settings/profiles/delete`, {

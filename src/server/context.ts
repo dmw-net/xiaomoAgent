@@ -11,6 +11,7 @@ import {
   modelReadyNow,
   onboardingDone,
   providerLabel,
+  sanitizeCatalog,
   sanitizeModelCaps,
   sanitizeThinkingMode,
   sanitizeThinkingParam,
@@ -204,6 +205,7 @@ export function normalizeModelPatch(input: { [K in keyof ModelSettings]?: unknow
     const n = Number(input.maxOutputTokens);
     patch.maxOutputTokens = Number.isFinite(n) && n >= 0 && n <= 10_000_000 ? Math.trunc(n) : 0;
   }
+  if (input.catalog !== undefined) patch.catalog = sanitizeCatalog(input.catalog);
 
   if (input.timeoutMs !== undefined) {
     const n = Number(input.timeoutMs);

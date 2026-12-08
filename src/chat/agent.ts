@@ -824,16 +824,21 @@ export function countReplayedImages(
   return n;
 }
 
-/** 这次调用真正生效的输入预算；没填上限时返回保守值并标明"这是估的"，界面要说破。
- *  room 是扣掉余量后允许发出去的量——裁剪决策只看 room。 */
-export function inputBudget(settings: { maxInputTokens: number }): {
+/**
+ * 这次调用真正生效的输入预算。
+ * 优先级：用户手动上限 > 模型列表识别到的上下文窗口 > 32K 保守估算。
+ * room 是扣掉余量后允许发出去的量——裁剪决策只看 room。
+ */
+export function inputBudget(settings: { maxInputTokens: number; catalog?: { contextWindow?: number } }): {
   limit: number;
   isFallback: boolean;
   room: number;
 } {
+  const detected = Number(settings.catalog?.contextWindow);
   const filled = settings.maxInputTokens > 0;
-  const limit = filled ? settings.maxInputTokens : FALLBACK_INPUT_LIMIT;
-  return { limit, isFallback: !filled, room: Math.floor(limit * BUDGET_HEADROOM) };
+  const hasDetected = Number.isFinite(detected) && detected > 0;
+  const limit = filled ? settings.maxInputTokens : hasDetected ? Math.trunc(detected) : FALLBACK_INPUT_LIMIT;
+  return { limit, isFallback: !filled && !hasDetected, room: Math.floor(limit * BUDGET_HEADROOM) };
 }
 
 /** 一次对话请求会发出去的全部内容，各占多少 token。 */

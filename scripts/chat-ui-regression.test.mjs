@@ -42,6 +42,8 @@ const assistantPermissionShared = readFileSync("frontend/src/features/assistant/
 const assistantPanelsSource = readFileSync("frontend/src/features/assistant/AssistantSettingsPanels.tsx", "utf8");
 const assistantPendingSource = readFileSync("frontend/src/features/assistant/PendingCard.tsx", "utf8");
 const settingsSource = readFileSync("frontend/src/features/settings/SettingsView.tsx", "utf8");
+const modelSectionSource = readFileSync("frontend/src/features/settings/ModelSection.tsx", "utf8");
+const settingsFormSource = readFileSync("frontend/src/features/settings/useSettingsForm.ts", "utf8");
 const agentSource = readFileSync("src/chat/agent.ts", "utf8");
 const toolsSource = readFileSync("src/mind/tools.ts", "utf8");
 const assistantSource = readFileSync("src/mind/assistant.ts", "utf8");
@@ -230,6 +232,40 @@ assert(assistantPermissionSource.includes("<AssistantAutoConfirmModal") && assis
 assert(!assistantPanelsSource.includes("lg-segmented"), "助手设置屏不得再保留第二套权限分段按钮");
 // 设置搜索必须能找到助手：搜「权限/助手」的落点是跨页召唤，不是工具台账。
 assert(/action: "assistant"[\s\S]*?title: "设置助手权限"/.test(settingsSource), "设置搜索必须收录「设置助手权限」并标记跨页 action");
+assert(
+  /lastInProvider[\s\S]*?providerModelCount === 1/.test(modelSectionSource),
+  "删除供应商下最后一个模型时必须把 lastInProvider 传给确认弹窗，避免供应商静默消失",
+);
+assert(
+  /const \[provInfoOpen[\s\S]*?useState\(false\)/.test(modelSectionSource)
+  && /const \[modelsOpen[\s\S]*?useState\(true\)/.test(modelSectionSource),
+  "供应商连接摘要默认折叠，模型列表默认展开",
+);
+assert(
+  /aria-expanded=\{provInfoOpen\}/.test(modelSectionSource)
+  && /aria-expanded=\{modelsOpen\}/.test(modelSectionSource)
+  && modelSectionSource.includes("prov-connection-body")
+  && modelSectionSource.includes("prov-models-body"),
+  "两处折叠必须带 aria-expanded 与对应内容区，不能只靠视觉箭头",
+);
+assert(
+  /setProvInfoOpen\(!group\.hasKey && !isLocalBase\(group\.baseUrl\)\)/.test(modelSectionSource),
+  "缺密钥的远程供应商必须自动展开连接信息",
+);
+assert(
+  /TEST_ALL_CONCURRENCY\s*=\s*4/.test(settingsFormSource)
+  && /const testProfiles\s*=/.test(settingsFormSource)
+  && modelSectionSource.includes('一键测试'),
+  "供应商模型列表必须提供有界并发的一键测试入口",
+);
+assert(
+  modelSectionSource.includes("GripVertical")
+  && modelSectionSource.includes("startProviderDrag(event, g.baseUrl)")
+  && modelSectionSource.includes("event.altKey")
+  && /const reorderProviders\s*=/.test(settingsFormSource)
+  && /providerOrder/.test(modelSectionSource),
+  "供应商列表必须支持指针拖拽与 Alt+方向键排序，并把顺序持久化",
+);
 assert(assistantDialogSource.includes("settingsSeq") && /open && settingsSeq > 0/.test(assistantDialogSource),
   "搜索召唤必须能把助手弹窗直接落到设置屏（settingsSeq 落位）");
 // 确认卡是理解信任模型的时刻：档位语境 + 就近调档入口必须常驻卡片。

@@ -32,6 +32,7 @@ const KV_MODEL = "settings.model";
 const KV_PERSONA = "settings.persona";
 const KV_PROFILES = "settings.model.profiles";
 const KV_PROVIDER_NAMES = "settings.model.providerNames";
+const KV_PROVIDER_ORDER = "settings.model.providerOrder";
 const KV_CAPABILITY_PREFIX = "settings.capability.";
 const KV_ONBOARDING = "settings.onboarding";
 const KV_PET = "settings.pet";
@@ -53,6 +54,18 @@ export type ModelCaps = {
 };
 
 export type ModelCapsKey = keyof ModelCaps;
+
+/** 从模型列表接口读到的能力元数据。与用户设置分开存：刷新接口信息不能覆盖手动上限。 */
+export type ModelCatalog = {
+  /** 模型总上下文窗口（输入 + 输出），来自 context_window/context_length。 */
+  contextWindow?: number;
+  /** 接口声明的最大输出能力。只用于展示与预算参考，不自动变成请求里的 max_tokens。 */
+  maxOutputTokens?: number;
+  /** 接口明确标记支持推理时才为 true；缺失/不支持都保持 undefined/false，不猜测。 */
+  reasoning?: boolean;
+  /** 每 token 的美元价格，来自部分聚合器的 pricing 字段。 */
+  pricing?: { prompt?: string; completion?: string };
+};
 
 export function emptyModelCaps(): ModelCaps {
   return { tools: false, vision: false, thinking: false, thinkingOnly: false, customProtocol: false };
@@ -138,6 +151,30 @@ function sanitizeTokenLimit(v: unknown): number {
   return Number.isFinite(n) && n >= 0 && n <= 10_000_000 ? Math.trunc(n) : 0;
 }
 
+/** 模型列表元数据的白名单净化；没有有效字段时返回 undefined，不占一份空对象。 */
+export function sanitizeCatalog(v: unknown): ModelCatalog | undefined {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const raw = v as Record<string, unknown>;
+  const out: ModelCatalog = {};
+  for (const key of ["contextWindow", "maxOutputTokens"] as const) {
+    const n = Number(raw[key]);
+    if (Number.isFinite(n) && n > 0 && n <= 10_000_000) out[key] = Math.trunc(n);
+  }
+  if (raw.reasoning === true || raw.reasoning === false) out.reasoning = raw.reasoning;
+  if (raw.pricing !== null && typeof raw.pricing === "object" && !Array.isArray(raw.pricing)) {
+    const pricing = raw.pricing as Record<string, unknown>;
+    const prompt = typeof pricing.prompt === "string" ? pricing.prompt.trim().slice(0, 64) : "";
+    const completion = typeof pricing.completion === "string" ? pricing.completion.trim().slice(0, 64) : "";
+    if (prompt !== "" || completion !== "") {
+      out.pricing = {
+        ...(prompt !== "" ? { prompt } : {}),
+        ...(completion !== "" ? { completion } : {}),
+      };
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /**
  * 一份 OpenAI 兼容接口配置（当前生效或存档都用它）。
  * caps/思考/上限这几个字段是「这台模型声称自己会什么」的元数据：
@@ -166,6 +203,8 @@ export type ModelSettings = {
   maxInputTokens: number;
   /** 单次回复输出上限（token），0 = 未填。 */
   maxOutputTokens: number;
+  /** 从模型列表接口识别到的能力元数据；用户手动上限仍以 maxInput/maxOutputTokens 为准。 */
+  catalog?: ModelCatalog;
 };
 
 /**
@@ -194,6 +233,7 @@ export type ModelProfile = {
   thinkingMode: ThinkingMode;
   maxInputTokens: number;
   maxOutputTokens: number;
+  catalog?: ModelCatalog;
 };
 
 export type CharacterCard = {
@@ -580,6 +620,8 @@ export type SettingsSnapshot = {
   activeProfileId: string | null;
   /** 供应商名表 baseUrl → 名字。供应商这一层是从 profiles 按接口地址派生的，没有独立的实体。 */
   providerNames: Record<string, string>;
+  /** 供应商拖拽顺序（baseUrl 列表）；新的/未列出的供应商排在已排序项之后。 */
+  providerOrder: string[];
   /**
    * 每张能力卡：可挑的档、哪一份在用（"" = 跟随主模型）、实际生效值。
    * `linkedToMain` 为真时这批档**就是「主对话模型」那批**（界面上是一个下拉，
@@ -887,6 +929,7 @@ function sanitizeProfile(input: Partial<ModelProfile>): ModelProfile {
     thinkingMode: sanitizeThinkingMode(input.thinkingMode),
     maxInputTokens: sanitizeTokenLimit(input.maxInputTokens),
     maxOutputTokens: sanitizeTokenLimit(input.maxOutputTokens),
+    catalog: sanitizeCatalog(input.catalog),
   };
 }
 
@@ -980,6 +1023,7 @@ function writeActiveFromProfile(profile: ModelProfile): void {
     thinkingMode: profile.thinkingMode ?? "",
     maxInputTokens: profile.maxInputTokens,
     maxOutputTokens: profile.maxOutputTokens,
+    catalog: profile.catalog,
   });
 }
 
@@ -1023,12 +1067,46 @@ function normBase(v: unknown): string {
 
 /** 去掉没有任何档在用的组名，别让这张表随删档越长越大。 */
 function pruneProviderNames(names: Record<string, string>): Record<string, string> {
-  // 供应商这一层是全局的：主模型档和能力端点档里出现过的地址都算"这一家还在"。
-  const alive = new Set([
+  const alive = aliveProviderBases();
+  return Object.fromEntries(Object.entries(names).filter(([base]) => alive.has(base)));
+}
+
+/** 供应商这一层是全局的：主模型档和能力端点档里出现过的地址都算"这一家还在"。 */
+function aliveProviderBases(): Set<string> {
+  return new Set([
     ...readProfiles().map((p) => normBase(p.baseUrl)),
     ...CAPABILITY_NAMES.flatMap((name) => readCapabilityProfiles(name).map((p) => normBase(p.baseUrl))),
-  ]);
-  return Object.fromEntries(Object.entries(names).filter(([base]) => alive.has(base)));
+  ].filter(Boolean));
+}
+
+function readProviderOrder(): string[] {
+  const raw = kvGet(KV_PROVIDER_ORDER);
+  if (raw === null) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return [...new Set(parsed.map(normBase).filter(Boolean))];
+  } catch {
+    console.warn(`[settings] ${KV_PROVIDER_ORDER} 不是合法 JSON，已忽略供应商顺序`);
+    return [];
+  }
+}
+
+/** 只保留仍在使用的供应商；顺序表随删档/搬家一起收口。 */
+function pruneProviderOrder(order: string[]): string[] {
+  const alive = aliveProviderBases();
+  return [...new Set(order.map(normBase).filter((base) => alive.has(base)))];
+}
+
+/** 保存供应商拖拽顺序。前端传全量；未出现在输入里的现存供应商自动追加在末尾。 */
+export function reorderProviders(input: unknown): number {
+  if (!Array.isArray(input)) throw new Error("供应商顺序必须是一个数组");
+  const alive = aliveProviderBases();
+  const requested = [...new Set(input.map(normBase).filter((base) => alive.has(base)))];
+  const appended = [...alive].filter((base) => !requested.includes(base));
+  const next = [...requested, ...appended];
+  writeJson(KV_PROVIDER_ORDER, next);
+  return next.length;
 }
 
 function readProviderNames(): Record<string, string> {
@@ -1098,6 +1176,10 @@ export function syncProviderConnection(fromBaseUrl: string, toBaseUrl: string, a
     delete names[from];
     if (moved) names[to] = moved;
     writeJson(KV_PROVIDER_NAMES, pruneProviderNames(names));
+    const order = readProviderOrder();
+    const index = order.indexOf(from);
+    if (index >= 0) order[index] = to;
+    writeJson(KV_PROVIDER_ORDER, pruneProviderOrder(order));
   }
   if (activeTouched) updateModel({ baseUrl: to, ...(key !== "" ? { apiKey: key } : {}) });
   return touched.length;
@@ -1108,6 +1190,9 @@ function tidyProviderNames(): void {
   const names = readProviderNames();
   const pruned = pruneProviderNames(names);
   if (Object.keys(pruned).length !== Object.keys(names).length) writeJson(KV_PROVIDER_NAMES, pruned);
+  const order = readProviderOrder();
+  const prunedOrder = pruneProviderOrder(order);
+  if (JSON.stringify(prunedOrder) !== JSON.stringify(order)) writeJson(KV_PROVIDER_ORDER, prunedOrder);
 }
 // ── 能力端点档（每张卡自己存一组「一家供应商 × 一个模型」）──────
 //
@@ -1445,6 +1530,7 @@ function sanitizeModel(input: ModelSettings): ModelSettings {
     thinkingMode: sanitizeThinkingMode(input.thinkingMode),
     maxInputTokens: sanitizeTokenLimit(input.maxInputTokens),
     maxOutputTokens: sanitizeTokenLimit(input.maxOutputTokens),
+    catalog: sanitizeCatalog(input.catalog),
   };
 }
 
@@ -1540,6 +1626,7 @@ export function settingsSnapshot(): SettingsSnapshot {
     profiles: listProfiles().map((p) => ({ ...p, active: p.id === activeId })),
     activeProfileId: activeId,
     providerNames: readProviderNames(),
+    providerOrder: readProviderOrder(),
     capabilities: Object.fromEntries(
       CAPABILITY_NAMES.map((name) => [name, {
         profiles: listCapabilityProfiles(name),

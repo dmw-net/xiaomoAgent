@@ -1,5 +1,5 @@
 import { settingsApi } from "../api";
-import type { CapabilityName, SettingsSnapshot } from "../types";
+import type { CapabilityName, ModelCatalog, SettingsSnapshot } from "../types";
 
 /**
  * 「模型配置」的一键导出 / 导入。
@@ -43,6 +43,7 @@ export type FileProfile = {
   thinkingMode: string;
   maxInputTokens: number;
   maxOutputTokens: number;
+  catalog?: ModelCatalog;
 };
 
 export type FileCapCard = {
@@ -72,6 +73,29 @@ export type ModelConfigFile = {
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
 const num = (v: unknown, fallback: number): number => (typeof v === "number" && Number.isFinite(v) ? v : fallback);
 
+const catalogOf = (v: unknown): ModelCatalog | undefined => {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const raw = v as Record<string, unknown>;
+  const out: ModelCatalog = {};
+  for (const key of ["contextWindow", "maxOutputTokens"] as const) {
+    const n = Number(raw[key]);
+    if (Number.isFinite(n) && n > 0 && n <= 10_000_000) out[key] = Math.trunc(n);
+  }
+  if (raw.reasoning === true || raw.reasoning === false) out.reasoning = raw.reasoning;
+  if (raw.pricing !== null && typeof raw.pricing === "object" && !Array.isArray(raw.pricing)) {
+    const p = raw.pricing as Record<string, unknown>;
+    const prompt = str(p.prompt);
+    const completion = str(p.completion);
+    if (prompt !== "" || completion !== "") {
+      out.pricing = {
+        ...(prompt !== "" ? { prompt } : {}),
+        ...(completion !== "" ? { completion } : {}),
+      };
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+};
+
 /** 档 + 接口地址 + 模型名：判定"这台机器上已经有这一份"的三件套。 */
 const triple = (label: string, baseUrl: string, name: string): string => `${label}\n${baseUrl}\n${name}`;
 
@@ -96,6 +120,7 @@ export function buildModelConfig(snap: SettingsSnapshot, withKeys: boolean): { f
       thinkingMode: str(p.thinkingMode),
       maxInputTokens: num(p.maxInputTokens, 0),
       maxOutputTokens: num(p.maxOutputTokens, 0),
+      ...(p.catalog ? { catalog: p.catalog } : {}),
     };
     const key = str(p.apiKey);
     if (key === "") {
@@ -210,6 +235,7 @@ export function parseModelConfig(raw: string): ModelConfigFile {
       thinkingMode: str(p.thinkingMode),
       maxInputTokens: num(p.maxInputTokens, 0),
       maxOutputTokens: num(p.maxOutputTokens, 0),
+      ...(catalogOf(p.catalog) ? { catalog: catalogOf(p.catalog) } : {}),
     });
   }
   if (profiles.length === 0) throw new Error("文件里一份模型档都没有（要么被起名为空，要么格式不对）");
@@ -313,6 +339,7 @@ export async function runImport(file: ModelConfigFile, snap: SettingsSnapshot): 
       extraBody: p.extraBody, caps: p.caps, thinkingLevel: p.thinkingLevel, thinkingLevels: p.thinkingLevels,
       thinkingParam: p.thinkingParam, thinkingMode: p.thinkingMode,
       maxInputTokens: p.maxInputTokens, maxOutputTokens: p.maxOutputTokens,
+      ...(p.catalog ? { catalog: p.catalog } : {}),
     };
     if (typeof p.apiKey === "string") payload.apiKey = p.apiKey;
     try {

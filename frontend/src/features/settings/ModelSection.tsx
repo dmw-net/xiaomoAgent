@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import {
-  ArrowLeft, ArrowRight, Check, Eye, EyeOff, FileDown, FileUp, Loader2,
+  ArrowLeft, ArrowRight, Check, ChevronDown, Eye, EyeOff, FileDown, FileUp, GripVertical, Loader2,
   Package, Pencil, Play, Plus, Server, ShieldCheck, Sparkles, Trash2, X, Zap,
 } from "lucide-react";
 import EmptyState from "../../components/EmptyState";
@@ -9,14 +9,14 @@ import ToggleSwitch from "../../components/ToggleSwitch";
 import { settingsApi } from "../../api";
 import { useDismiss } from "../../hooks/useDismiss";
 import { CHAT_PRESETS, CAPABILITY_GROUPS } from "./presets";
-import { groupByProvider, normBase, type ProviderGroup } from "../../lib/providers";
+import { groupByProvider, normBase, providerTitle, type ProviderGroup } from "../../lib/providers";
 import { SETTINGS_CHANGED_EVENT } from "../../lib/ui-prefs";
 import { offerToast } from "../../lib/toast";
 import {
   buildModelConfig, downloadModelConfig, planImport, parseModelConfig, runImport,
   type ImportPlan, type ModelConfigFile,
 } from "../../lib/model-config";
-import type { ModelCaps, ProfileItem, ThinkingModeId, ThinkingParamId } from "../../types";
+import type { ListedModel, ModelCaps, ModelCatalog, ProfileItem, ThinkingModeId, ThinkingParamId } from "../../types";
 import { TIMEOUT_HINT, TIMEOUT_MAX_SEC, TIMEOUT_MIN_SEC, timeoutSecOf, type SettingsForm } from "./useSettingsForm";
 
 /** 添加/编辑面板的本地表单。密钥直接回填已保存的真实值（本机应用），眼睛按钮可明文查看。 */
@@ -38,6 +38,8 @@ type Draft = {
   thinkingMode: ThinkingModeId;
   maxInput: string;
   maxOutput: string;
+  /** 接口识别到的窗口/输出/推理/价格；用户上限字段留空时才用它。 */
+  catalog: ModelCatalog | null;
   /** 往已有的一家下面加模型：true 时不问名字（档名=模型名），也不该再让人起名。 */
   underProvider: boolean;
 };
@@ -53,7 +55,7 @@ const NO_CAPS: ModelCaps = {
 const emptyDraft = (): Draft => ({
   id: null, label: "", baseUrl: "", key: "", name: "", timeout: "90", extra: "",
   caps: { ...NO_CAPS }, thinkingLevel: "", thinkingLevels: [], thinkingParam: "effort", thinkingMode: "auto",
-  maxInput: "", maxOutput: "", underProvider: false,
+  maxInput: "", maxOutput: "", catalog: null, underProvider: false,
 });
 
 const CAP_DEFS: Array<{ key: keyof ModelCaps; label: string }> = [
@@ -472,9 +474,21 @@ export default function ModelSection({ form, revealAdvanced, focusProfile = "", 
       thinkingMode: p.thinkingMode === "" ? "auto" : (p.thinkingMode ?? "auto"),
       maxInput: p.maxInputTokens ? String(p.maxInputTokens) : "",
       maxOutput: p.maxOutputTokens ? String(p.maxOutputTokens) : "",
+      catalog: p.catalog ?? null,
       underProvider: false,
     });
   };
+
+  // 拉完列表后，如果当前模型名就在返回列表里，顺手同步能力元数据。
+  // 只更新接口识别值，不动用户手动填的 maxInput/maxOutput，也不改思考开关。
+  useEffect(() => {
+    if (!draft || draft.name.trim() === "" || form.modelList.models.length === 0) return;
+    const match = form.modelList.models.find((model) => model.id === draft.name.trim());
+    if (!match) return;
+    const nextCatalog = catalogOf(match);
+    if (JSON.stringify(draft.catalog) === JSON.stringify(nextCatalog)) return;
+    set({ catalog: nextCatalog });
+  }, [form.modelList.models, draft?.name]);
 
   // 从上下文圆环点「去设置」过来：直接把**圆环量的那一档**打开（见下方 reveal 那段）。
   // 停在列表页等于把人领到门口又让用户自己找门——高级参数还藏在折叠区里。
@@ -531,6 +545,7 @@ export default function ModelSection({ form, revealAdvanced, focusProfile = "", 
       caps: draft.caps, thinkingLevel: draft.thinkingLevel, thinkingLevels: draft.thinkingLevels,
       thinkingParam: draft.thinkingParam, thinkingMode: draft.thinkingMode,
       maxInput: draft.maxInput, maxOutput: draft.maxOutput,
+      catalog: draft.catalog,
     });
     if (!saved) return;
     setDraft(null);
@@ -542,7 +557,7 @@ export default function ModelSection({ form, revealAdvanced, focusProfile = "", 
   // 后端不存供应商实体：同一批档里接口地址相同的就是同一家（见 settings.ts 那段注释）。
   // 所以这里只是把档按 baseUrl 归组，外加一张"这家叫什么"的名字表。
   const names = form.saved?.providerNames ?? {};
-  const groups = groupByProvider(profiles, names);
+  const groups = groupByProvider(profiles, names, form.saved?.providerOrder ?? []);
   const activeBase = normBase(profiles.find((p) => p.id === form.saved?.activeProfileId)?.baseUrl);
   const [sel, setSel] = useState("");
   // 选中的那家被删掉或改了地址就自动跟上去：宁可显示别家，也不要停在一个不存在的地址上
@@ -552,15 +567,82 @@ export default function ModelSection({ form, revealAdvanced, focusProfile = "", 
   const [provRaw, setProvRaw] = useState<{ from: string; url: string; key: string; label: string } | null>(null);
   const [provBusy, setProvBusy] = useState(false);
   const [showProvKey, setShowProvKey] = useState(false);
+  const [provInfoOpen, setProvInfoOpen] = useState(false);
+  const [modelsOpen, setModelsOpen] = useState(true);
   // 窄屏不横滑供应商列表（手机上滑十行很难点准），改成一个自绘的下拉菜单。
   // 不用原生 select：它的弹层不吃主题，暗色下是系统那块浅蓝补丁（见 foundation.css 那条注释）。
   const [dropOpen, setDropOpen] = useState(false);
+  const [draggingProvider, setDraggingProvider] = useState<string | null>(null);
+  const [dropProvider, setDropProvider] = useState<string | null>(null);
+  const providerDragRef = useRef<{ from: string; over: string | null; pointerId: number } | null>(null);
+  const suppressProviderClickRef = useRef(false);
   // 判定全在 useDismiss：它听 pointerdown，打开那一发的按下比监听器存在更早，
   // 不会"点开即关"，所以这里不需要任何时间宽限。
   useDismiss(dropOpen, () => setDropOpen(false));
   // 换一家就重新取一次现值；在同一家里编辑中的内容不会被后台快照刷新冲掉
   const d = provRaw?.from === shown ? provRaw : { from: shown, url: shown, key: baseKey, label: group?.label ?? "" };
   const provDirty = group !== null && (d.url !== group.baseUrl || d.key !== baseKey || d.label !== group.label);
+  const saveProviderOrder = (from: string, to: string): void => {
+    if (from === to) return;
+    const order = groups.map((item) => item.baseUrl);
+    const fromIndex = order.indexOf(from);
+    const toIndex = order.indexOf(to);
+    if (fromIndex < 0 || toIndex < 0) return;
+    order.splice(fromIndex, 1);
+    order.splice(toIndex, 0, from);
+    form.reorderProviders(order);
+  };
+  const moveProvider = (baseUrl: string, delta: -1 | 1): void => {
+    const index = groups.findIndex((item) => item.baseUrl === baseUrl);
+    const target = groups[index + delta];
+    if (index < 0 || !target) return;
+    saveProviderOrder(baseUrl, target.baseUrl);
+  };
+  const startProviderDrag = (event: ReactPointerEvent<HTMLSpanElement>, baseUrl: string): void => {
+    if (form.busy !== "" || event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    suppressProviderClickRef.current = true;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    providerDragRef.current = { from: baseUrl, over: baseUrl, pointerId: event.pointerId };
+    setDraggingProvider(baseUrl);
+    setDropProvider(baseUrl);
+  };
+  const moveProviderDrag = (event: ReactPointerEvent<HTMLSpanElement>): void => {
+    const drag = providerDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.preventDefault();
+    const hit = document.elementFromPoint(event.clientX, event.clientY)
+      ?.closest('[data-provider-base]') as HTMLElement | null;
+    const over = hit?.dataset.providerBase ?? null;
+    if (over !== null && over !== drag.over) {
+      drag.over = over;
+      setDropProvider(over);
+    }
+  };
+  const finishProviderDrag = (event: ReactPointerEvent<HTMLSpanElement>, commit: boolean): void => {
+    const drag = providerDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    try { event.currentTarget.releasePointerCapture(event.pointerId); } catch { /* 指针可能已释放 */ }
+    providerDragRef.current = null;
+    setDraggingProvider(null);
+    setDropProvider(null);
+    if (commit) saveProviderOrder(drag.from, drag.over ?? drag.from);
+    setTimeout(() => { suppressProviderClickRef.current = false; }, 0);
+  };
+  const providerKeyState = group === null
+    ? ""
+    : group.hasKey ? "密钥已配置" : isLocalBase(group.baseUrl) ? "本地可留空" : "缺少密钥";
+  const activeModel = group?.models.find((model) => model.id === form.saved?.activeProfileId) ?? null;
+  const testingAll = group !== null && form.busy === "test-all";
+
+  // 已配置完整的一家用摘要就够；缺地址/密钥时直接展开，别把问题藏进折叠区。
+  useEffect(() => {
+    if (!group) return;
+    setProvInfoOpen(!group.hasKey && !isLocalBase(group.baseUrl));
+    setModelsOpen(true);
+    setShowProvKey(false);
+  }, [shown]);
 
   // 「去设置」要落到哪一档：点名的那档优先（联系人可能单独绑了档，圆环量的就是它），
   // 没点名才退回全局在用的那档。用「序号 + id」记住已经执行过的那一次：
@@ -620,15 +702,65 @@ export default function ModelSection({ form, revealAdvanced, focusProfile = "", 
   const fmtCtx = (n: number | undefined): string =>
     n && n > 0 ? (n >= 1_000_000 ? Math.round(n / 1_000_000) + "M" : Math.round(n / 1024) + "K") : "";
 
+  /** pricing 的单位是「每 token 美元」；界面统一换算成每百万 token。 */
+  const fmtPrice = (value: string | undefined): string => {
+    if (!value) return "";
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    const perM = n * 1_000_000;
+    return `$${perM < 1 ? perM.toFixed(2) : perM.toFixed(1)}/M`;
+  };
+
+  const catalogOf = (model: ListedModel): ModelCatalog | null => {
+    const catalog: ModelCatalog = {
+      ...(model.contextWindow != null ? { contextWindow: model.contextWindow } : {}),
+      ...(model.maxOutputTokens != null ? { maxOutputTokens: model.maxOutputTokens } : {}),
+      ...(model.reasoning != null ? { reasoning: model.reasoning } : {}),
+      ...(model.pricing != null ? { pricing: model.pricing } : {}),
+    };
+    return Object.keys(catalog).length > 0 ? catalog : null;
+  };
+
+  const catalogMeta = (catalog?: ModelCatalog | null): string => [
+    catalog?.contextWindow ? `窗口 ${fmtCtx(catalog.contextWindow)}` : "",
+    catalog?.maxOutputTokens ? `最大输出 ${fmtCtx(catalog.maxOutputTokens)}` : "",
+    catalog?.reasoning === true ? "支持推理" : "",
+    fmtPrice(catalog?.pricing?.completion),
+  ].filter(Boolean).join(" · ");
+
+  const candidateMeta = (model: ListedModel): string => catalogMeta(catalogOf(model));
+
+  /** 选中候选时只自动带安全信息：接口元数据、显示名、推理标记；不擅自写请求上限。 */
+  const pickModelCandidate = (model: ListedModel): void => {
+    if (!draft) return;
+    const catalog = catalogOf(model);
+    const reasoningPatch = catalog?.reasoning === true
+      ? { caps: { ...draft.caps, thinking: true } }
+      : {};
+    set({ name: model.id, catalog, ...reasoningPatch });
+  };
+
   /** 一家下面的一个模型档。地址不重复写——整组共用同一个地址，它在供应商那一栏。 */
-  const modelRow = (p: typeof profiles[number]): JSX.Element => {
+  const modelRow = (p: typeof profiles[number], providerName: string, providerModelCount: number): JSX.Element => {
     const activeRow = p.id === form.saved?.activeProfileId;
     const testing = form.busy === "test:" + p.id;
     const result = form.profileTestResult[p.id];
+    const contextWindow = p.catalog?.contextWindow ?? p.maxInputTokens;
+    const outputCap = p.catalog?.maxOutputTokens ?? p.maxOutputTokens;
+    const price = fmtPrice(p.catalog?.pricing?.completion);
     return (
       <div key={p.id} id={"ml-row-" + p.id} className={"ml-row" + (activeRow ? " active" : "") + (flash === p.id ? " flash" : "")}>
         <div className="ml-info">
-          <div className="ml-name">{p.name || "未填模型名"}<CapsTags caps={p.caps} />{fmtCtx(p.maxInputTokens) !== "" && <span className="ml-tags"><span className="ml-tag">{fmtCtx(p.maxInputTokens)}</span></span>}</div>
+          <div className="ml-name">
+            {p.name || "未填模型名"}
+            <CapsTags caps={p.caps} />
+            <span className="ml-tags">
+              {fmtCtx(contextWindow) !== "" && <span className="ml-tag">{p.catalog?.contextWindow ? "窗口 " : "输入 "}{fmtCtx(contextWindow)}</span>}
+              {fmtCtx(outputCap) !== "" && <span className="ml-tag">输出 {fmtCtx(outputCap)}</span>}
+              {p.catalog?.reasoning === true && <span className="ml-tag">推理</span>}
+              {price !== "" && <span className="ml-tag">{price}</span>}
+            </span>
+          </div>
           <div className="ml-meta">{p.label}</div>
           {result && (
             <div className={"ml-test " + result.kind} title={result.text}>
@@ -648,7 +780,11 @@ export default function ModelSection({ form, revealAdvanced, focusProfile = "", 
           <button type="button" className="ml-btn" title="编辑" aria-label="编辑"
             onClick={(e) => { e.stopPropagation(); openEdit(p.id); }}><Pencil size={15} /></button>
           <button type="button" className="ml-btn danger" title="删除" aria-label="删除"
-            disabled={form.busy !== ""} onClick={() => form.deleteProfile(p.id, p.label)}><Trash2 size={15} /></button>
+            disabled={form.busy !== ""}
+            onClick={() => form.deleteProfile(p.id, p.label, {
+              providerLabel: providerName,
+              lastInProvider: providerModelCount === 1,
+            })}><Trash2 size={15} /></button>
         </div>
       </div>
     );
@@ -657,22 +793,43 @@ export default function ModelSection({ form, revealAdvanced, focusProfile = "", 
   /** 拉回来的模型名筛选用（清单是全量，不截断）。 */
   const lq = listQuery.trim().toLowerCase();
   // 前缀命中的排前面（输入 deepseek 时 deepseek-chat 该在 [官B]deepseek-… 之前），其余按名字排
-  const modelShown = (form.modelList?.ids ?? [])
-    .filter((id) => lq === "" || id.toLowerCase().includes(lq))
-    .sort((a, b) => (a.toLowerCase().startsWith(lq) ? 0 : 1) - (b.toLowerCase().startsWith(lq) ? 0 : 1)
-      || a.localeCompare(b));
+  const modelShown = (form.modelList?.models ?? [])
+    .filter((model) => lq === "" || model.id.toLowerCase().includes(lq))
+    .sort((a, b) => (a.id.toLowerCase().startsWith(lq) ? 0 : 1) - (b.id.toLowerCase().startsWith(lq) ? 0 : 1)
+      || a.id.localeCompare(b.id));
 
   /** 一家一行。窄屏的下拉菜单和宽屏的侧栏共用这一个渲染函数，两处不会长得不一样。 */
-  const provRow = (g: ProviderGroup<ProfileItem>): JSX.Element => (
-    <button key={g.baseUrl || "（没填地址）"} type="button" aria-pressed={g.baseUrl === shown}
-      className={"prov-row" + (g.baseUrl === shown ? " on" : "")}
-      title={g.baseUrl || "这家没填接口地址"}
-      onClick={() => { setSel(g.baseUrl); setProvRaw(null); setDropOpen(false); }}>
-      <span className={"dot " + (g.hasKey ? "on" : "off")} />
-      <span className="prov-name">{g.label || "（没起名字）"}</span>
-      <span className="prov-count">{g.models.length} 个模型</span>
-    </button>
-  );
+  const provRow = (g: ProviderGroup<ProfileItem>): JSX.Element => {
+    const dragging = draggingProvider === g.baseUrl;
+    const dropTarget = draggingProvider !== null && dropProvider === g.baseUrl && !dragging;
+    return (
+      <button key={g.baseUrl || "（没填地址）"} type="button" data-provider-base={g.baseUrl}
+        aria-pressed={g.baseUrl === shown}
+        className={"prov-row" + (g.baseUrl === shown ? " on" : "") + (dragging ? " dragging" : "") + (dropTarget ? " drop-target" : "")}
+        title={g.baseUrl || "这家没填接口地址"}
+        onKeyDown={(event) => {
+          if (!event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
+          event.preventDefault();
+          moveProvider(g.baseUrl, event.key === "ArrowUp" ? -1 : 1);
+        }}
+        onClick={() => {
+          if (suppressProviderClickRef.current) return;
+          setSel(g.baseUrl); setProvRaw(null); setDropOpen(false);
+        }}>
+        <span className={"dot " + (g.hasKey ? "on" : "off")} />
+        <span className="prov-name">{g.label || "（没起名字）"}</span>
+        <span className="prov-count">{g.models.length} 个模型</span>
+        <span className="prov-drag-handle" aria-hidden="true" title="拖动排序"
+          onPointerDown={(event) => startProviderDrag(event, g.baseUrl)}
+          onPointerMove={moveProviderDrag}
+          onPointerUp={(event) => finishProviderDrag(event, true)}
+          onPointerCancel={(event) => finishProviderDrag(event, false)}
+          onClick={(event) => event.stopPropagation()}>
+          <GripVertical size={14} strokeWidth={2} />
+        </span>
+      </button>
+    );
+  };
 
   return (
     <div className="section" id="settings-models">
@@ -729,47 +886,95 @@ export default function ModelSection({ form, revealAdvanced, focusProfile = "", 
 
             {group && (
               <div className="prov-detail">
-                <div className="field">
-                  <label htmlFor="prov-name">供应商名</label>
-                  <input id="prov-name" maxLength={24} value={d.label} placeholder={shown.replace(/^https?:\/\//, "").split("/")[0]}
-                    onChange={(e) => setProvRaw({ ...d, label: e.target.value })} />
-                  <div className="hint">{group.named ? "这一家共用的名字。" : "还没起名字，现在显示的是它第一个模型的名字。"}</div>
-                </div>
-                <div className="field">
-                  <label htmlFor="prov-url">接口地址（Base URL）</label>
-                  <input id="prov-url" title="协议：OpenAI Chat Completions，地址填到 /v1 这一层" placeholder="https://api.deepseek.com/v1" value={d.url}
-                    onChange={(e) => setProvRaw({ ...d, url: e.target.value })} />
-                  <div className="hint">填服务商给的地址，一般到 <code>/v1</code> 为止。</div>
-                </div>
-                <div className="field">
-                  <label htmlFor="prov-key">API 密钥</label>
-                  <div className="key-wrap">
-                    {/* autoComplete=new-password：别让浏览器把密钥当登录密码 autofill/存进密码本（与能力端点同口径）。 */}
-                    <input id="prov-key" type={showProvKey ? "text" : "password"} value={d.key} placeholder="sk-..."
-                      autoComplete="new-password" onChange={(e) => setProvRaw({ ...d, key: e.target.value })} />
-                    <button type="button" className="key-eye" aria-label={showProvKey ? "隐藏密钥" : "显示密钥"}
-                      title={showProvKey ? "隐藏密钥" : "显示密钥"} onClick={() => setShowProvKey((v) => !v)}>
-                      {showProvKey ? <EyeOff size={15} /> : <Eye size={15} />}
-                    </button>
-                  </div>
-                  <div className="hint">改地址或密钥，这一家所有模型一起变；密钥留空就是不改。</div>
-                </div>
-                <div className="actions">
-                  <button type="button" className="primary sm" id="btn-save-provider" disabled={!provDirty || provBusy || form.busy !== ""}
-                    onClick={() => { void saveProvider(); }}>
-                    {provBusy ? "保存中…" : `保存供应商${provDirty ? `（同步 ${group.models.length} 个模型）` : ""}`}
+                <section className={"prov-connection" + (provInfoOpen ? " open" : "")}>
+                  <button type="button" className="prov-connection-summary"
+                    aria-expanded={provInfoOpen} aria-controls="prov-connection-body"
+                    onClick={() => setProvInfoOpen((open) => !open)}>
+                    <span className="prov-summary-copy">
+                      <b>{providerTitle(group, names)}</b>
+                      <small>{hostOf(group.baseUrl) || "未填接口地址"} · {group.models.length} 个模型</small>
+                    </span>
+                    <span className="prov-summary-flags">
+                      <span className={"prov-connection-state" + (group.hasKey ? " ok" : isLocalBase(group.baseUrl) ? " local" : " missing")}>
+                        {providerKeyState}
+                      </span>
+                      {provDirty && <span className="prov-unsaved">未保存</span>}
+                    </span>
+                    <ChevronDown className="prov-fold-icon" size={16} aria-hidden="true" />
                   </button>
-                </div>
 
-                <div className="prov-models-head">
-                  <div className="subhead">模型列表</div>
-                  <button type="button" className="btn sm" id="btn-add-under-provider" disabled={draft !== null}
-                    title="地址和密钥沿用这一家，只填模型名和它的参数"
-                    onClick={(e) => { e.stopPropagation(); openAdd({ baseUrl: group.baseUrl, key: baseKey, underProvider: true }); }}>
-                    <Plus size={13} strokeWidth={2.2} style={{ verticalAlign: -2 }} /> 添加模型
-                  </button>
-                </div>
-                {group.models.map((p) => modelRow(p))}
+                  {provInfoOpen && (
+                    <div className="prov-connection-body" id="prov-connection-body">
+                      <div className="field">
+                        <label htmlFor="prov-name">供应商名</label>
+                        <input id="prov-name" maxLength={24} value={d.label} placeholder={shown.replace(/^https?:\/\//, "").split("/")[0]}
+                          onChange={(e) => setProvRaw({ ...d, label: e.target.value })} />
+                        <div className="hint">{group.named ? "这一家共用的名字。" : "还没起名字，现在显示的是它第一个模型的名字。"}</div>
+                      </div>
+                      <div className="field">
+                        <label htmlFor="prov-url">接口地址（Base URL）</label>
+                        <input id="prov-url" title="协议：OpenAI Chat Completions，地址填到 /v1 这一层" placeholder="https://api.deepseek.com/v1" value={d.url}
+                          onChange={(e) => setProvRaw({ ...d, url: e.target.value })} />
+                        <div className="hint">填服务商给的地址，一般到 <code>/v1</code> 为止。</div>
+                      </div>
+                      <div className="field">
+                        <label htmlFor="prov-key">API 密钥</label>
+                        <div className="key-wrap">
+                          {/* autoComplete=new-password：别让浏览器把密钥当登录密码 autofill/存进密码本（与能力端点同口径）。 */}
+                          <input id="prov-key" type={showProvKey ? "text" : "password"} value={d.key} placeholder="sk-..."
+                            autoComplete="new-password" onChange={(e) => setProvRaw({ ...d, key: e.target.value })} />
+                          <button type="button" className="key-eye" aria-label={showProvKey ? "隐藏密钥" : "显示密钥"}
+                            title={showProvKey ? "隐藏密钥" : "显示密钥"} onClick={() => setShowProvKey((v) => !v)}>
+                            {showProvKey ? <EyeOff size={15} /> : <Eye size={15} />}
+                          </button>
+                        </div>
+                        <div className="hint">改地址或密钥，这一家所有模型一起变；密钥留空就是不改。</div>
+                      </div>
+                      <div className="actions">
+                        <button type="button" className="primary sm" id="btn-save-provider" disabled={!provDirty || provBusy || form.busy !== ""}
+                          onClick={() => { void saveProvider(); }}>
+                          {provBusy ? "保存中…" : `保存供应商${provDirty ? `（同步 ${group.models.length} 个模型）` : ""}`}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </section>
+
+                <section className={"prov-models" + (modelsOpen ? " open" : "")}>
+                  <div className="prov-models-head">
+                    <button type="button" className="prov-models-toggle"
+                      aria-expanded={modelsOpen} aria-controls="prov-models-body"
+                      onClick={() => setModelsOpen((open) => !open)}>
+                      <span className="prov-models-title">模型列表 <span className="prov-models-count">{group.models.length}</span></span>
+                      {activeModel && (
+                        <span className="prov-models-active">使用中 · {activeModel.name || activeModel.label}</span>
+                      )}
+                      <ChevronDown className="prov-fold-icon" size={16} aria-hidden="true" />
+                    </button>
+                    <div className="prov-models-actions">
+                      <button type="button" className="btn sm prov-test-all" id="btn-test-provider-models"
+                        disabled={form.busy !== "" || (!group.hasKey && !isLocalBase(group.baseUrl))}
+                        title="并发测试当前供应商下的全部模型，不写入聊天记录"
+                        onClick={() => {
+                          setModelsOpen(true);
+                          form.testProfiles(group.models.map((model) => model.id), providerTitle(group, names));
+                        }}>
+                        {testingAll ? <Loader2 size={13} className="spin" /> : <Zap size={13} strokeWidth={2.2} />}
+                        {testingAll ? "测试中…" : "一键测试"}
+                      </button>
+                      <button type="button" className="btn sm" id="btn-add-under-provider" disabled={draft !== null}
+                        title="地址和密钥沿用这一家，只填模型名和它的参数"
+                        onClick={(e) => { e.stopPropagation(); openAdd({ baseUrl: group.baseUrl, key: baseKey, underProvider: true }); }}>
+                        <Plus size={13} strokeWidth={2.2} style={{ verticalAlign: -2 }} /> 添加模型
+                      </button>
+                    </div>
+                  </div>
+                  {modelsOpen && (
+                    <div className="prov-models-body" id="prov-models-body">
+                      {group.models.map((p) => modelRow(p, providerTitle(group, names), group.models.length))}
+                    </div>
+                  )}
+                </section>
               </div>
             )}
           </div>
@@ -927,15 +1132,20 @@ export default function ModelSection({ form, revealAdvanced, focusProfile = "", 
                     {form.modelList.show && (
                       <div className="model-pick" id="modelList">
                         <input className="model-filter" id="model-filter" value={listQuery} aria-label="筛选模型名"
-                          placeholder={`在拉到的 ${form.modelList.ids.length} 个里筛…`}
+                          placeholder={`在拉到的 ${form.modelList.models.length} 个里筛…`}
                           onChange={(e) => setListQuery(e.target.value)} />
                         <div className="model-pick-list">
-                          {modelShown.map((id) => (
-                            <button key={id} type="button" title={id} onClick={() => set({ name: id })}>{id}</button>
+                          {modelShown.map((model) => (
+                            <button key={model.id} type="button" title={model.id} onClick={() => pickModelCandidate(model)}>
+                              <span className="model-pick-copy">
+                                <span className="model-pick-main">{model.id}</span>
+                                {candidateMeta(model) !== "" && <span className="model-pick-meta">{candidateMeta(model)}</span>}
+                              </span>
+                            </button>
                           ))}
                           {modelShown.length === 0 && <div className="hint">没匹配到，清空筛选框就能看全部。</div>}
                         </div>
-                        <div className="hint">显示 {modelShown.length} / {form.modelList.ids.length} 个 · 点一个填进模型名。</div>
+                        <div className="hint">显示 {modelShown.length} / {form.modelList.models.length} 个 · 点一个填模型名；接口带的能力参数会一并识别。</div>
                       </div>
                     )}
                     <div className="hint">
@@ -962,6 +1172,13 @@ export default function ModelSection({ form, revealAdvanced, focusProfile = "", 
                   <details className="advanced" open={advOpen}
                     onToggle={(e) => { setAdvOpen(e.currentTarget.open); }}>
                     <summary>高级参数（能力 / 思考 / 上下文 / 超时 / 额外参数）</summary>
+
+                    {draft.catalog && catalogMeta(draft.catalog) !== "" && (
+                      <div className="ml-catalog-summary">
+                        <span className="ml-catalog-label">接口识别</span>
+                        <span>{catalogMeta(draft.catalog)}</span>
+                      </div>
+                    )}
 
                     <div className="field">
                       <label>模型能力（按服务商文档勾选）</label>
@@ -1036,7 +1253,11 @@ export default function ModelSection({ form, revealAdvanced, focusProfile = "", 
                   <div className="form-row">
                     <div className="field">
                       <label htmlFor="ml-4">输入上限（token）</label>
-                      <input id="ml-4" inputMode="numeric" placeholder="如 131072；留空按 32K 保守估算" value={draft.maxInput}
+                      <input id="ml-4" inputMode="numeric"
+                        placeholder={draft.catalog?.contextWindow
+                          ? `自动识别 ${draft.catalog.contextWindow}；留空即使用`
+                          : "如 131072；留空按 32K 保守估算"}
+                        value={draft.maxInput}
                         onChange={(e) => set({ maxInput: e.target.value.replace(/[^\d]/g, "") })} />
                       <div className="adv-chips">
                         {INPUT_LIMIT_CHIPS.map((c) => (
@@ -1044,11 +1265,19 @@ export default function ModelSection({ form, revealAdvanced, focusProfile = "", 
                             onClick={() => set({ maxInput: String(c.tokens) })}>{c.label}</button>
                         ))}
                       </div>
-                      <div className="hint">对话历史最多能带多长；留空按保守值算，配大了会提前截断。</div>
+                      <div className="hint">
+                        {draft.catalog?.contextWindow
+                          ? "接口已识别上下文窗口；留空自动使用，手动填写会覆盖它。"
+                          : "对话历史最多能带多长；留空按 32K 保守值算，配大了会提前截断。"}
+                      </div>
                     </div>
                     <div className="field">
                       <label htmlFor="ml-5">输出上限（token）</label>
-                      <input id="ml-5" inputMode="numeric" placeholder="如 8192；留空=不填" value={draft.maxOutput}
+                      <input id="ml-5" inputMode="numeric"
+                        placeholder={draft.catalog?.maxOutputTokens
+                          ? `接口最大 ${draft.catalog.maxOutputTokens}；留空=不发送`
+                          : "如 8192；留空=不填"}
+                        value={draft.maxOutput}
                         onChange={(e) => set({ maxOutput: e.target.value.replace(/[^\d]/g, "") })} />
                       <div className="adv-chips">
                         {OUTPUT_LIMIT_CHIPS.map((c) => (
@@ -1056,7 +1285,11 @@ export default function ModelSection({ form, revealAdvanced, focusProfile = "", 
                             onClick={() => set({ maxOutput: String(c.tokens) })}>{c.label}</button>
                         ))}
                       </div>
-                      <div className="hint">一次回复最长能写多长；留空就不发这个字段，由服务商按模型的上下文窗口决定（想更稳可以填 8192）。</div>
+                      <div className="hint">
+                        {draft.catalog?.maxOutputTokens
+                          ? "接口值只表示最大能力，不会自动变成 max_tokens；留空仍交给服务商默认，手动填写才发送。"
+                          : "一次回复最长能写多长；留空就不发这个字段，由服务商按模型的上下文窗口决定（想更稳可以填 8192）。"}
+                      </div>
                     </div>
                   </div>
 

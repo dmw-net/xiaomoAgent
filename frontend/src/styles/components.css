@@ -1000,17 +1000,105 @@ button.prov-row {
 }
 button.prov-row:hover { background: var(--bg-hover); color: var(--text); }
 button.prov-row.on { border-color: var(--border-strong); background: var(--bg-sunken); color: var(--text); }
+button.prov-row.dragging { opacity: .55; border-style: dashed; }
+button.prov-row.drop-target {
+  border-color: var(--sel-border); background: var(--sel-bg); color: var(--accent-ink);
+}
 .prov-row .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--text-subtle); }
 .prov-row .dot.on { background: var(--success); }
 .prov-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .prov-count { flex: none; font-size: var(--text-note); color: var(--text-subtle); }
-.prov-detail { display: flex; flex-direction: column; gap: var(--space-5); min-width: 0; }
-.prov-models-head {
-  display: flex; align-items: center; gap: var(--space-4);
-  margin-top: var(--space-6); padding-top: var(--space-5); border-top: 1px dashed var(--border);
+.prov-drag-handle {
+  position: relative; display: inline-flex; align-items: center; justify-content: flex-end; flex: none;
+  width: 14px; min-height: 28px; margin-left: -9px; color: var(--text-subtle); cursor: grab;
+  opacity: .45; touch-action: none; transition: color var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
 }
-.prov-models-head .subhead { margin-bottom: 0; }
-.prov-models-head .btn { margin-left: auto; }
+.prov-drag-handle::before { content: ""; position: absolute; inset: -11px -8px; }
+button.prov-row:hover .prov-drag-handle,
+button.prov-row:focus-visible .prov-drag-handle,
+button.prov-row.dragging .prov-drag-handle { opacity: 1; color: var(--accent-ink); }
+.prov-drag-handle:active { cursor: grabbing; }
+.prov-detail { display: flex; flex-direction: column; gap: var(--space-5); min-width: 0; }
+.prov-connection {
+  border: 1px solid var(--border); border-radius: var(--radius-lg);
+  background: var(--bg-elevated); overflow: hidden;
+  transition: border-color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+}
+.prov-connection.open { border-color: var(--border-strong); }
+.prov-connection-summary {
+  display: flex; align-items: center; gap: var(--space-3); width: 100%;
+  padding: var(--space-4) var(--space-5); text-align: left; background: transparent;
+}
+.prov-connection-summary:hover { background: var(--bg-hover); }
+.prov-summary-copy { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: 2px; }
+.prov-summary-flags { display: flex; align-items: center; gap: var(--space-2); flex: none; }
+.prov-summary-copy b {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text); font-size: var(--text-base); font-weight: 600;
+}
+.prov-summary-copy small {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text-subtle); font-size: var(--text-xs);
+}
+.prov-connection-state {
+  flex: none; padding: 2px var(--space-3); border-radius: var(--radius-full);
+  color: var(--text-muted); background: var(--bg-sunken); border: 1px solid var(--border);
+  font-size: var(--text-xs); white-space: nowrap;
+}
+.prov-connection-state.ok {
+  color: var(--success); border-color: color-mix(in srgb, var(--success) 38%, transparent);
+  background: color-mix(in srgb, var(--success) 8%, transparent);
+}
+.prov-connection-state.missing {
+  color: var(--danger); border-color: color-mix(in srgb, var(--danger) 38%, transparent);
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+}
+.prov-unsaved {
+  flex: none; padding: 2px var(--space-3); border-radius: var(--radius-full);
+  color: var(--warn-text); border: 1px solid color-mix(in srgb, var(--warn-text) 38%, transparent);
+  background: color-mix(in srgb, var(--warn-text) 8%, transparent); font-size: var(--text-xs); white-space: nowrap;
+}
+.prov-fold-icon {
+  flex: none; color: var(--text-subtle); transform: rotate(0deg);
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+.prov-connection.open .prov-fold-icon,
+.prov-models.open .prov-fold-icon { transform: rotate(180deg); }
+.prov-connection-body {
+  display: flex; flex-direction: column; gap: var(--space-5);
+  padding: var(--space-5); border-top: 1px dashed var(--border);
+}
+.prov-models {
+  padding-top: var(--space-4); border-top: 1px dashed var(--border);
+}
+.prov-models-head { display: flex; align-items: center; gap: var(--space-3); }
+.prov-models-toggle {
+  display: flex; align-items: center; gap: var(--space-3); flex: 1; min-width: 0;
+  padding: 0 var(--space-2) 0 0; text-align: left; background: transparent;
+}
+.prov-models-toggle:hover .prov-models-title { color: var(--accent-ink); }
+.prov-models-title {
+  display: inline-flex; align-items: center; gap: var(--space-2); flex: none;
+  color: var(--text); font-size: var(--text-base); font-weight: 600;
+  transition: color var(--dur-fast) var(--ease-out);
+}
+.prov-models-count {
+  min-width: 22px; padding: 1px var(--space-2); border-radius: var(--radius-full);
+  color: var(--text-muted); background: var(--bg-sunken); border: 1px solid var(--border);
+  font-size: var(--text-xs); font-weight: 500; text-align: center;
+}
+.prov-models-active {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text-subtle); font-size: var(--text-xs);
+}
+.prov-models-toggle .prov-fold-icon { margin-left: auto; }
+.prov-models-actions { display: flex; align-items: center; gap: var(--space-2); flex: none; }
+.prov-models-actions .btn { flex: none; }
+button.prov-test-all {
+  color: var(--accent-ink); border-color: var(--sel-border); background: var(--sel-bg);
+}
+button.prov-test-all:hover:not(:disabled) { border-color: var(--accent); color: var(--accent-ink-hover); }
+.prov-models-body { display: flex; flex-direction: column; margin-top: var(--space-3); }
 /* 拉回来的模型清单：全量可搜、限高滚动，模型再多也全部够得到，
    不会把「高级参数」和保存按钮挤出弹窗。 */
 .model-pick { display: flex; flex-direction: column; gap: var(--space-2); margin-top: var(--space-3); }
@@ -1021,13 +1109,44 @@ button.prov-row.on { border-color: var(--border-strong); background: var(--bg-su
   border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-sunken);
 }
 .model-pick-list button {
-  display: block; width: 100%; text-align: left; padding: var(--space-2) var(--space-3);
+  display: block; flex: 0 0 auto;
+  width: 100%; text-align: left; padding: var(--space-2) var(--space-3);
   border: none; border-radius: var(--radius-sm); background: transparent; color: var(--text-muted);
   font-size: var(--text-note); cursor: pointer;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .model-pick-list button:hover { background: var(--bg-hover); color: var(--accent-ink); }
+.model-pick-copy {
+  display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-4);
+  width: 100%; min-width: 0;
+}
+.model-pick-main {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.model-pick-meta {
+  flex: 0 1 auto; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text-subtle); font-size: var(--text-xs);
+}
 @media (max-width: 760px), (max-height: 520px) {
+  .prov-connection-summary { flex-wrap: wrap; align-items: flex-start; }
+  .prov-summary-copy { flex: 1 1 calc(100% - 32px); }
+  .prov-summary-flags { order: 3; width: 100%; }
+  .prov-models-head { align-items: flex-start; flex-wrap: wrap; }
+  .prov-models-toggle {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; row-gap: var(--space-1);
+    flex: 1 1 100%; gap: var(--space-2);
+  }
+  .prov-models-title { grid-column: 1; grid-row: 1; }
+  .prov-models-active { grid-column: 1 / -1; grid-row: 2; }
+  .prov-models-toggle .prov-fold-icon { grid-column: 2; grid-row: 1; align-self: center; }
+  .prov-models-actions { width: 100%; justify-content: flex-end; }
+  .prov-models-actions .btn { flex: 1; justify-content: center; }
+  .model-pick-list button {
+    min-height: var(--tap-min); padding-block: var(--space-3); line-height: 1.45;
+  }
+  .model-pick-copy { flex-direction: column; align-items: flex-start; gap: var(--space-2); }
+  .model-pick-main,
+  .model-pick-meta { display: block; width: 100%; max-width: none; line-height: 1.45; }
+  .model-pick-meta { padding-top: var(--space-1); white-space: normal; overflow: visible; text-overflow: clip; }
   .prov-pane { grid-template-columns: minmax(0, 1fr); gap: var(--space-5); }
   .prov-list { display: none; }
   .prov-drop {
@@ -1523,6 +1642,17 @@ button.art-act.danger:hover:not(:disabled) { color: var(--danger); border-color:
   font-size: var(--text-xs); font-weight: 500; padding: 1px var(--space-3); border-radius: var(--radius-full);
   color: var(--text-muted); background: var(--bg-sunken);
   border: 1px solid var(--border);
+}
+.ml-catalog-summary {
+  display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-3);
+  padding: var(--space-3) var(--space-4); border-radius: var(--radius-md);
+  color: var(--text-muted); background: var(--bg-sunken); border: 1px solid var(--border);
+  font-size: var(--text-note);
+}
+.ml-catalog-label {
+  flex: none; padding: 1px var(--space-3); border-radius: var(--radius-full);
+  color: var(--accent-ink); background: var(--sel-bg); border: 1px solid var(--sel-border);
+  font-size: var(--text-xs); font-weight: 600;
 }
 
 /* 密钥显示/隐藏 */

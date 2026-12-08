@@ -23,6 +23,7 @@ import {
   modelConfig,
   personaConfig,
   providerLabel,
+  reorderProviders,
   renameProvider,
   resetAll,
   saveProfile,
@@ -253,7 +254,13 @@ export const modelPingRoute: Route = async ({ req, res, path, method }) => {
   if (want !== "chat") {
     const listed = await listModels(10_000, settings);
     result.list = listed.ok
-      ? { ok: true, elapsedMs: listed.elapsedMs, ids: listed.ids, chatIds: listed.ids.filter(isChatModelId) }
+      ? {
+          ok: true,
+          elapsedMs: listed.elapsedMs,
+          ids: listed.ids,
+          chatIds: listed.ids.filter(isChatModelId),
+          models: listed.models,
+        }
       : { ok: false, code: listed.error.code, message: listed.error.message };
   }
   if (want !== "list") {
@@ -381,20 +388,42 @@ export const profilesDeleteRoute: Route = async ({ req, res, path, method }) => 
     });
     return true;
   }
+  const beforeDelete = listProfiles();
+  const target = beforeDelete.find((p) => p.id === body.id);
+  const provider = target ? providerLabel(target.baseUrl, beforeDelete) : "";
+  const isLastInProvider = target !== undefined
+    && beforeDelete.filter((p) => p.baseUrl === target.baseUrl).length === 1;
   const removed = deleteProfile(body.id);
   if (!removed) {
     sendJson(res, 404, { ok: false, code: "PROFILE_NOT_FOUND", error: "配置档不存在，可能已被删除" });
     return true;
   }
-  sendJson(res, 200, { ok: true, ...snapshotResponse(), note: "已删除这份配置档（当前生效的模型不受影响）" });
+  sendJson(res, 200, {
+    ok: true,
+    ...snapshotResponse(),
+    note: isLastInProvider
+      ? `已删除这份配置档；「${provider}」下已没有模型，供应商入口已从列表移除（接口地址和密钥不再保留）。当前生效的模型不受影响`
+      : "已删除这份配置档（当前生效的模型不受影响）",
+  });
   return true;
 };
 
-/** 供应商（按接口地址从配置档派生的一层）：rename 给这一家起显示名；sync 改地址/密钥并同步所有模型档。 */
+/** 供应商（按接口地址从配置档派生的一层）：rename 起显示名；sync 改地址/密钥；reorder 保存拖拽顺序。 */
 export const providersRoute: Route = async ({ req, res, path, method }) => {
   if (!(method === "POST" && path === "/api/settings/providers")) return false;
-  const body = await readJson<{ op?: unknown; baseUrl?: unknown; toBaseUrl?: unknown; label?: unknown; apiKey?: unknown }>(req);
+  const body = await readJson<{
+    op?: unknown; baseUrl?: unknown; toBaseUrl?: unknown; label?: unknown; apiKey?: unknown; order?: unknown;
+  }>(req);
   const op = typeof body.op === "string" ? body.op : "";
+  if (op === "reorder") {
+    try {
+      const count = reorderProviders(body.order);
+      sendJson(res, 200, { ok: true, ...snapshotResponse(), note: `已调整 ${count} 家供应商的顺序` });
+    } catch (error) {
+      sendJson(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+    return true;
+  }
   const baseUrl = typeof body.baseUrl === "string" ? body.baseUrl.trim() : "";
   if (baseUrl === "") {
     sendJson(res, 400, { ok: false, error: "缺少供应商的接口地址" });
@@ -411,7 +440,7 @@ export const providersRoute: Route = async ({ req, res, path, method }) => {
       resetToolsUnsupported(); // 端点变了：旧的「不支持 tools」探测结论作废
       note = `已同步到这一家的 ${n} 个模型`;
     } else {
-      sendJson(res, 400, { ok: false, error: "op 只能是 rename / sync" });
+      sendJson(res, 400, { ok: false, error: "op 只能是 rename / sync / reorder" });
       return true;
     }
   } catch (error) {

@@ -26,6 +26,7 @@ export const normBase = (v: string | null | undefined): string => (v ?? "").trim
 export function groupByProvider<T extends Endpoint>(
   items: T[],
   names: Record<string, string>,
+  order: string[] = [],
 ): ProviderGroup<T>[] {
   const groups: ProviderGroup<T>[] = [];
   for (const p of items) {
@@ -38,7 +39,9 @@ export function groupByProvider<T extends Endpoint>(
     g.models.push(p);
     if ((p.apiKey ?? "") !== "") g.hasKey = true;
   }
-  return groups;
+  const rank = new Map(order.map((base, index) => [normBase(base), index]));
+  return groups.sort((a, b) =>
+    (rank.get(a.baseUrl) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b.baseUrl) ?? Number.MAX_SAFE_INTEGER));
 }
 
 /** 一组（或一个地址）的显示名。 */

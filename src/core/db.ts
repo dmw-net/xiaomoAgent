@@ -402,6 +402,12 @@ ensureColumn("turns", "variant_index", "variant_index INTEGER NOT NULL DEFAULT 0
 // 前端靠它显示「◀ 2/3 ▶」切换条。全量变体载荷不下发（与 tool_detail 同一条膨胀纪律）。
 ensureColumn("messages", "variant_index", "variant_index INTEGER");
 ensureColumn("messages", "variant_count", "variant_count INTEGER NOT NULL DEFAULT 0");
+// 每次生成尝试的唯一身份。候选工具卡/半成品只属于当前 attempt；失败、取消与启动清扫
+// 都按它精确清理，不能靠 message id 水位猜（进程崩溃后水位已经丢失）。
+ensureColumn("messages", "attempt_id", "attempt_id TEXT");
+ensureColumn("turns", "active_attempt_id", "active_attempt_id TEXT");
+// JSON：kind + 编辑前文本/附件。编辑失败或进程重启时据此原样恢复用户消息。
+ensureColumn("turns", "active_attempt_meta", "active_attempt_meta TEXT");
 // 存量回复补齐版本元信息：每条回复天生是自己的第 1 版——聊天页常驻「1/1 + 生成入口」，
 // 老对话不补的话只有重答过的轮才有切换条。幂等：只碰还是 0 的首气泡行，重跑无副作用。
 db.exec(`UPDATE messages SET variant_index = 0, variant_count = 1

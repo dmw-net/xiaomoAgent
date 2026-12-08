@@ -81,8 +81,8 @@ export function retryTurn(id: string, cid?: string): Promise<unknown> {
   return postJson(cq("/api/turn/" + encodeURIComponent(id) + "/retry", cid));
 }
 
-/** 重新生成：整轮回答作废重答，仅对最新一轮开放（后端校验）。 */
-/** 终止还在飞的那一轮：整轮抹掉不留痕。已结束的处理单会被后端拒成 400。 */
+/** 重新生成：生成成功后才替换旧回答；任意已完成轮次都可重答。 */
+/** 终止还在飞的那一轮：只清本次候选，已有 canonical 回答保留。已结束的处理单会被后端拒成 400。 */
 export function cancelTurn(id: string, cid?: string): Promise<unknown> {
   return postJson(cq("/api/turn/" + encodeURIComponent(id) + "/cancel", cid));
 }

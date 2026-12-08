@@ -173,7 +173,7 @@ const turnRetryRoute: Route = async ({ res, path, method }) => {
 };
 
 const turnRegenerateRoute: Route = async ({ res, path, method }) => {
-  // 重新生成：只对最新一轮的已完成回复开放，整轮气泡作废重答（与失败重试同一条流水线）。
+  // 重新生成：对任意已完成轮次开放；最新轮替换 canonical，较早轮原位更新。
   if (!(method === "POST" && path.startsWith("/api/turn/") && path.endsWith("/regenerate"))) return false;
   const id = decodeURIComponent(path.slice("/api/turn/".length, -"/regenerate".length));
   try {
@@ -403,12 +403,16 @@ const messageTextRoute: Route = async ({ req, res, url, path, method }) => {
   }
   if (!ownMessageOrReject(url, res, id)) return true;
   // 两个角色共用这一条「只改文本」通道：各自的 UPDATE 都按 role + superseded_at 收窄，互斥。
-  const changed = updateAssistantText(id, text.slice(0, 4000)) || updateUserMessageText(id, text.slice(0, 4000));
-  if (!changed) {
-    sendJson(res, 400, { ok: false, error: "这条消息改不了（可能已被删除或撤回）" });
-    return true;
+  try {
+    const changed = updateAssistantText(id, text.slice(0, 4000)) || updateUserMessageText(id, text.slice(0, 4000));
+    if (!changed) {
+      sendJson(res, 400, { ok: false, error: "这条消息改不了（可能已被删除或撤回）" });
+      return true;
+    }
+    sendJson(res, 200, { ok: true, note: "文本已更新" });
+  } catch (error) {
+    sendJson(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) });
   }
-  sendJson(res, 200, { ok: true, note: "文本已更新" });
   return true;
 };
 

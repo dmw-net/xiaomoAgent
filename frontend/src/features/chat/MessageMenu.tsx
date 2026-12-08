@@ -149,7 +149,8 @@ export default function MessageMenu({ menu, setMenu, addNotice, onEdit, onReedit
             气泡下方可左右切换；较早的轮次会把新回复写回它原来的位置，后面那些轮保留不动。 */}
         {m.superseded_at === null && m.turn_id !== null && (m.role === "user" || m.kind === "chat") &&
           item("重新生成", "生成新的回答，旧版本保留可切换", null, () => { close(); onRegenerate(m); })}
-        {item("撤回", "把这条撤掉，联系人不会再记得", null, () => { close(); onRetract(m); })}
+        {m.role === "user" &&
+          item("撤回", "把这条撤掉，联系人不会再记得", null, () => { close(); onRetract(m); })}
         {item("删除", "这条和联系人的回答一起删，找不回来了", "danger",
           () => onRequestDelete(m))}
       </>

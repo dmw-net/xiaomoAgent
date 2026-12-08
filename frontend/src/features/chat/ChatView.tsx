@@ -1561,8 +1561,8 @@ export default function ChatView({ characterName, ownerName, ownerAvatar, contac
       .finally(() => setBusy(false));
   }, [addNotice, busyGuard, cid, pullAffected]);
 
-  /** 重新生成：整轮回答作废重答，任何一轮都行（较早的轮次写回它原来的气泡位置）。
-   *  旧气泡即刻本地撤下，新回复由 watch 盯着落地。 */
+  /** 重新生成：候选在后台生成，成功时才替换旧回答；任何一轮都行。
+   *  旧气泡必须保留到 watch 收到 done，失败/取消时它就是仍在显示的 canonical 回答。 */
   const doRegenerate = useCallback((m: MessageRow): void => {
     if (!m.turn_id || busyGuard()) return;
     const tid = m.turn_id;
@@ -1573,7 +1573,6 @@ export default function ChatView({ characterName, ownerName, ownerAvatar, contac
     setBusy(true);
     chatApi.regenerateTurn(tid, cid)
       .then(() => {
-        setMsgs((prev) => prev.filter((x) => x.turn_id !== tid || x.role !== "assistant"));
         addNotice("重新答一次，马上就好", { info: true });
         // fullRedraw：重答较早的轮次时后端是写回原气泡行的，行号不变，增量拉取看不见。
         watch(tid, { fullRedraw: true });
@@ -1617,7 +1616,7 @@ export default function ChatView({ characterName, ownerName, ownerAvatar, contac
   }, [draft, drawArmed, send]);
 
   /**
-   * 终止还在飞的那一轮。整轮抹掉不留痕（与被打断同一套语义：删气泡、不写回复、不跑抽取）。
+   * 终止还在飞的那一轮。只撤候选气泡；重答时有旧 canonical 回答则保留它（不跑抽取）。
    *
    * 判据用 typing 不是 busy：`send()` 只置 typing(true)，busy 是重试/撤回/删除/编辑那些
    * 本地操作在用的闸门——只看 busy 的话，刚发完消息这个按钮根本不会出现。
@@ -3327,7 +3326,7 @@ export default function ChatView({ characterName, ownerName, ownerAvatar, contac
             </span>
             <div className="chat-failure-copy">
               <b>{failure.empty ? "这次没有生成回复" : "这次回复没有完成"}</b>
-              <span>{failure.empty ? "模型返回了空内容，可以重新生成一次。" : "可能是模型超时、网络中断或服务商限流；消息已经保留。"}</span>
+              <span>{failure.empty ? "模型返回了空内容，可以重新生成一次。" : "可能是模型超时、网络中断或服务商限流；你的消息已经保留，可以直接重试。"}</span>
             </div>
             <button type="button" className="retry"
               onClick={() => (failure.empty ? regenerateEmpty(failure.id) : retry(failure.id))}>

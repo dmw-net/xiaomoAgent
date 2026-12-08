@@ -18,7 +18,7 @@ import { createHttpServer } from "./server.ts";
 import * as lan from "./core/lan.ts";
 import { startProactiveLoop, stopProactiveLoop, runProactiveCheck, pruneProactiveBacklog, pruneFinishedTasks } from "./mind/proactive.ts";
 import { maybeRunConsolidation } from "./chat/consolidate.ts";
-import { sweepStaleTurns } from "./chat/agent.ts";
+import { repairTurnVariantArchives, sweepStaleTurns } from "./chat/agent.ts";
 import { backfillMemoryEmbeddings } from "./mind/memory.ts";
 import { isChatModelId, listModels, pingChat } from "./settings/model.ts";
 import { writeRuntimeHandshake, clearRuntimeHandshake } from "./core/runtime.ts";
@@ -123,6 +123,8 @@ if (weHoldLease) beginDuty();
 // 中途补位的场景下前任可能只是短暂停摆，它的在飞轮次不该被我们判死。
 const staleTurns = weHoldLease ? sweepStaleTurns() : 0;
 if (staleTurns > 0) console.log(`[startup] 清扫 ${staleTurns} 条因重启中断的处理单（已标记失败，可重试）`);
+const repairedVariants = weHoldLease ? repairTurnVariantArchives() : 0;
+if (repairedVariants > 0) console.log(`[startup] 修复 ${repairedVariants} 条旧回复版本指针/错位存档`);
 const pruned = weHoldLease ? pruneProactiveBacklog() : { orphans: 0, folded: 0 };
 if (pruned.orphans + pruned.folded > 0) {
   console.log(`[startup] 主动性修复：孤儿清理 ${pruned.orphans} 条、旧任务并入节拍 ${pruned.folded} 条`);

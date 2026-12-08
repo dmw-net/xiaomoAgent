@@ -97,6 +97,8 @@ export function insertMessage(input: {
   toolResult?: string | null;
   /** 这一版回复的生成速度（token/秒）：只挂轮内第一条气泡，界面显示用。 */
   tokensPerSec?: number | null;
+  /** 生成尝试 id：候选行可被失败/取消/重启精确清理；正式历史行可保留。 */
+  attemptId?: string | null;
 }): number {
   const conversationId = input.conversationId || localConversationId(input.contactId);
   const now = Date.now();
@@ -104,8 +106,8 @@ export function insertMessage(input: {
       `INSERT INTO messages
          (channel, role, text, kind, turn_id, contact_id, conversation_id, sender_id, sender_name,
           source_message_id, reply_to_message_id, at_bot, source_meta, attachments, attachment_meta, reasoning,
-          tool_detail, tool_call_id, tool_name, tool_args, tool_result, tokens_per_sec, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          tool_detail, tool_call_id, tool_name, tool_args, tool_result, tokens_per_sec, attempt_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       input.channel,
@@ -130,6 +132,7 @@ export function insertMessage(input: {
       input.toolArgs ?? null,
       input.toolResult ?? null,
       input.tokensPerSec ?? null,
+      input.attemptId ?? null,
       now,
     );
   touchConversation(conversationId, now);
@@ -229,22 +232,129 @@ function parseTurnVariants(raw: string | null | undefined): TurnVariant[] {
   }
 }
 
-/**
- * 重答前把这一轮现有的回复气泡初始化为 variants[0]（只在没有存档时做一次）。
- * 已经有存档的轮次，库里的气泡就是 variants[variant_index] 本身，不重复存。
- * 这一轮没有回复（失败重试）时什么都不做。
- * 导出面：retryTurn 是业务入口，这个函数直接导出只为回归测试能驱动存档路径。
- */
-export function ensureTurnVariants(turnId: string): void {
+type AttemptKind = "send" | "retry" | "regenerate" | "edit";
+
+type AttemptMeta = {
+  kind: AttemptKind;
+  /** 仅 edit：用户消息被改写前的原文与附件 JSON，失败/重启时原样恢复。 */
+  previousUserText?: string;
+  previousUserAttachments?: string | null;
+  /** 仅 edit：成功提交后才允许回收的被替换附件；失败回滚时它们仍被恢复的旧消息引用。 */
+  removedUserAttachments?: string[];
+};
+
+function attemptMetaJson(
+  kind: AttemptKind,
+  previousUserText?: string,
+  previousUserAttachments?: string | null,
+  removedUserAttachments?: string[],
+): string {
+  return JSON.stringify({
+    kind,
+    ...(previousUserText === undefined ? {} : { previousUserText }),
+    ...(previousUserAttachments === undefined ? {} : { previousUserAttachments }),
+    ...(removedUserAttachments === undefined ? {} : { removedUserAttachments }),
+  } satisfies AttemptMeta);
+}
+
+function parseAttemptMeta(raw: string | null | undefined): AttemptMeta {
+  if (typeof raw !== "string" || raw === "") return { kind: "retry" };
+  try {
+    const parsed = JSON.parse(raw) as Partial<AttemptMeta> | null;
+    const kind = parsed?.kind;
+    if (kind === "send" || kind === "retry" || kind === "regenerate" || kind === "edit") {
+      return {
+        kind,
+        ...(typeof parsed?.previousUserText === "string" ? { previousUserText: parsed.previousUserText } : {}),
+        ...(parsed && "previousUserAttachments" in parsed
+          ? { previousUserAttachments: typeof parsed.previousUserAttachments === "string" ? parsed.previousUserAttachments : null }
+          : {}),
+        ...(Array.isArray(parsed?.removedUserAttachments)
+          ? { removedUserAttachments: parsed.removedUserAttachments.filter((url): url is string => typeof url === "string") }
+          : {}),
+      };
+    }
+  } catch { /* 坏 meta 按普通重试收尾，至少不会阻断清理 */ }
+  return { kind: "retry" };
+}
+
+/** 生成中的轮次禁止并发的删除、撤回、编辑和版本切换；后端是最终闸门。 */
+function assertTurnIdle(turnId: string): void {
   const turn = getTurn(turnId);
-  if (!turn || (turn.variants !== null && turn.variants !== undefined && turn.variants !== "")) return;
+  if (!turn) throw new Error("处理单不存在");
+  if (turn.status === "running" || (turn.active_attempt_id !== null && turn.active_attempt_id !== undefined)) {
+    throw new Error("这一轮还在生成中，先停止或等它结束");
+  }
+}
+
+function attachmentUrls(raw: string | null | undefined): string[] {
+  if (typeof raw !== "string" || raw === "") return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((url): url is string => typeof url === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function candidateAttachmentUrls(turnId: string, attemptId: string): string[] {
+  const rows = q(
+    `SELECT attachments FROM messages
+     WHERE turn_id = ? AND attempt_id = ? AND attachments IS NOT NULL`,
+  ).all(turnId, attemptId) as Array<{ attachments: string | null }>;
+  return rows.flatMap((row) => attachmentUrls(row.attachments));
+}
+
+/**
+ * 失败、取消、启动清扫的唯一收尾：只删本次 attempt 的候选行，恢复编辑前用户内容，
+ * 保留旧 canonical 与版本存档。所有生成结束路径都复用这里，避免各自漏一步。
+ */
+function discardTurnAttempt(
+  turnId: string,
+  attemptId: string | null | undefined,
+  status: "failed" | "cancelled",
+  error: string | null,
+): void {
+  const turn = getTurn(turnId);
+  const meta = parseAttemptMeta(turn?.active_attempt_meta);
+  const preservedReply = snapshotTurnVariant(turnId)?.texts.join("\n\n") ?? null;
+  const candidateUrls = attemptId ? candidateAttachmentUrls(turnId, attemptId) : [];
+  const userRow = meta.kind === "edit"
+    ? q(`SELECT id, attachments FROM messages WHERE turn_id = ? AND role = 'user' ORDER BY id ASC LIMIT 1`)
+        .get(turnId) as { id: number; attachments: string | null } | undefined
+    : undefined;
+  const editedUrls = userRow ? attachmentUrls(userRow.attachments) : [];
+  const previousAttachments = meta.previousUserAttachments ?? null;
+  const previousUrls = new Set(attachmentUrls(previousAttachments));
+  const releaseUrls = [...candidateUrls, ...editedUrls.filter((url) => !previousUrls.has(url))];
+
+  withTx(() => {
+    if (attemptId) {
+      q(`DELETE FROM messages WHERE turn_id = ? AND attempt_id = ?`).run(turnId, attemptId);
+    }
+    if (meta.kind === "edit" && userRow && meta.previousUserText !== undefined) {
+      q(`UPDATE messages SET text = ?, attachments = ? WHERE id = ?`)
+        .run(meta.previousUserText, previousAttachments, userRow.id);
+      q(`UPDATE turns SET text = ?, attachments = ? WHERE id = ?`)
+        .run(meta.previousUserText, previousAttachments, turnId);
+    }
+    q(
+      `UPDATE turns SET status = ?, reply = ?, reasoning_draft = NULL, error = ?, finished_at = ?,
+         active_attempt_id = NULL, active_attempt_meta = NULL WHERE id = ?`,
+    ).run(status, preservedReply, error, Date.now(), turnId);
+  });
+  if (releaseUrls.length > 0) releaseMediaFiles(releaseUrls);
+}
+
+/** 把当前 canonical 回复读成版本快照；只读，不改库。 */
+function snapshotTurnVariant(turnId: string): TurnVariant | null {
   const rows = q(
     `SELECT text, attachments, attachment_meta, reasoning, tokens_per_sec, created_at FROM messages
      WHERE turn_id = ? AND role = 'assistant' AND kind = 'chat' ORDER BY id ASC`,
   ).all(turnId) as Array<{ text: string; attachments: string | null; attachment_meta: string | null; reasoning: string | null; tokens_per_sec: number | null; created_at: number }>;
-  if (rows.length === 0) return;
+  if (rows.length === 0) return null;
   // 附件/元信息/思考/生成速度只挂在第一颗气泡上（与落库时同一纪律），存档按同样的形状收。
-  const record: TurnVariant = {
+  return {
     texts: rows.map((row) => row.text),
     attachments: rows[0]?.attachments ?? null,
     attachment_meta: rows[0]?.attachment_meta ?? null,
@@ -252,6 +362,37 @@ export function ensureTurnVariants(turnId: string): void {
     tokens_per_sec: rows[0]?.tokens_per_sec ?? null,
     created_at: rows[0]?.created_at ?? Date.now(),
   };
+}
+
+/** 这一轮是否还有 canonical 对话回复（工具卡不算）。 */
+function hasCanonicalAssistantReply(turnId: string): boolean {
+  const row = q(
+    `SELECT COUNT(*) AS c FROM messages WHERE turn_id = ? AND role = 'assistant' AND kind = 'chat'`,
+  ).get(turnId) as { c: number };
+  return row.c > 0;
+}
+
+/** 这一轮是否已经有提交过的版本存档。 */
+function hasStoredTurnVariants(turnId: string): boolean {
+  return parseTurnVariants(getTurn(turnId)?.variants).length > 0;
+}
+
+/** 起跑前的 assistant 消息水位：之后新插入的候选行 id 一定大于它。 */
+function assistantMessageWatermark(turnId: string): number {
+  const row = q(`SELECT MAX(id) AS id FROM messages WHERE turn_id = ? AND role = 'assistant'`)
+    .get(turnId) as { id: number | null } | undefined;
+  return row?.id ?? 0;
+}
+
+/**
+ * 重答前把这一轮现有的回复气泡初始化为 variants[0]（只在没有存档时做一次）。
+ * 正式生成链不再提前调用它；保留导出面供回归测试与手动修复驱动。
+ */
+export function ensureTurnVariants(turnId: string): void {
+  const turn = getTurn(turnId);
+  if (!turn || (turn.variants !== null && turn.variants !== undefined && turn.variants !== "")) return;
+  const record = snapshotTurnVariant(turnId);
+  if (!record) return;
   q(`UPDATE turns SET variants = ?, variant_index = 0 WHERE id = ?`)
     .run(JSON.stringify([record]), turnId);
 }
@@ -288,6 +429,39 @@ export function appendTurnVariant(
 }
 
 /**
+ * 启动期修复旧 bug 留下的 canonical/archive 错位：当前可见回答不在 variants 里时补进去；
+ * 已在存档里但指针指错时，把 active 指回它的真实序号。幂等，不动没有错位的轮次。
+ */
+export function repairTurnVariantArchives(): number {
+  const rows = q(`SELECT id, variants, variant_index FROM turns WHERE variants IS NOT NULL AND variants <> ''`)
+    .all() as Array<{ id: string; variants: string; variant_index: number | null }>;
+  let repaired = 0;
+  withTx(() => {
+    for (const row of rows) {
+      const list = parseTurnVariants(row.variants);
+      const canonical = snapshotTurnVariant(row.id);
+      if (list.length === 0 || canonical === null) continue;
+      const matchedIndex = list.findIndex((variant) => sameTurnVariant(variant, canonical));
+      if (matchedIndex >= 0) {
+        if ((row.variant_index ?? 0) === matchedIndex) continue;
+        q(`UPDATE turns SET variant_index = ? WHERE id = ?`).run(matchedIndex, row.id);
+        syncVariantMeta(row.id);
+        repaired += 1;
+        continue;
+      }
+      list.push(canonical);
+      while (list.length > TURN_VARIANT_CAP) list.shift();
+      const index = list.length - 1;
+      q(`UPDATE turns SET variants = ?, variant_index = ? WHERE id = ?`)
+        .run(JSON.stringify(list), index, row.id);
+      syncVariantMeta(row.id);
+      repaired += 1;
+    }
+  });
+  return repaired;
+}
+
+/**
  * 把版本元信息写到这一轮第一条 assistant 气泡上：前端的切换条只渲染在那里。
  * 没有存档的回复也算「1/1」——每条回复天生是自己的第 1 版，右位的生成入口常驻。
  */
@@ -300,6 +474,111 @@ export function syncVariantMeta(turnId: string): void {
     `UPDATE messages SET variant_index = ?, variant_count = ?
      WHERE id = (SELECT MIN(id) FROM messages WHERE turn_id = ? AND role = 'assistant' AND kind = 'chat')`,
   ).run(index, count, turnId);
+}
+
+/**
+ * 候选成功后的唯一提交点：存档旧版、写回/插入 canonical、推进 active 指针和 turn 状态
+ * 全在一个事务里。调用时旧回复仍在库里，所以快照不会采到候选半成品。
+ */
+function sameTurnVariant(left: TurnVariant, right: TurnVariant): boolean {
+  return left.texts.length === right.texts.length
+    && left.texts.every((text, index) => text === right.texts[index])
+    && (left.attachments ?? null) === (right.attachments ?? null)
+    && (left.attachment_meta ?? null) === (right.attachment_meta ?? null)
+    && (left.reasoning ?? null) === (right.reasoning ?? null);
+}
+
+function commitTurnReply(input: {
+  turn: TurnRow;
+  contactId: string;
+  conversationId: string;
+  /** 模型本轮完整定稿；可包含单换行，不能用分条后的 join 结果反推。 */
+  reply: string;
+  parts: string[];
+  attachments: string | null;
+  attachmentMeta: string | null;
+  reasoning: string | null;
+  tokensPerSec: number | null;
+  collapseIntoId: number | null;
+  assistantWatermark: number;
+  versioned: boolean;
+  attemptId: string;
+  removedUserAttachments: string[];
+}): void {
+  const previous = input.versioned ? snapshotTurnVariant(input.turn.id) : null;
+  withTx(() => {
+    let list = input.versioned ? parseTurnVariants(getTurn(input.turn.id)?.variants) : [];
+    if (input.versioned) {
+      // 首次版本化重答时，当前 canonical 才是 variants[0]；已有存档的轮次不重复收。
+      if (list.length === 0 && previous !== null) {
+        list = [previous];
+      } else if (
+        previous !== null
+        && !list.some((variant) => sameTurnVariant(variant, previous))
+      ) {
+        // 修复旧 bug 留下的 canonical/archive 错位：当前可见回答也必须进入版本链。
+        list.push(previous);
+      }
+      list.push({
+        texts: input.parts,
+        attachments: input.attachments,
+        attachment_meta: input.attachmentMeta,
+        reasoning: input.reasoning,
+        tokens_per_sec: input.tokensPerSec,
+        created_at: Date.now(),
+      });
+      while (list.length > TURN_VARIANT_CAP) list.shift();
+      const index = list.length - 1;
+      q(`UPDATE turns SET variants = ?, variant_index = ? WHERE id = ?`)
+        .run(JSON.stringify(list), index, input.turn.id);
+    }
+
+    if (input.collapseIntoId !== null) {
+      // 较早轮次原位更新第一颗气泡；候选工具卡和旧的多气泡都删掉，避免回复或工具过程
+      // 以更大的 message id 掉到后续对话之后。版本切换同样不保留工具卡。
+      q(`DELETE FROM messages WHERE turn_id = ? AND role = 'assistant' AND id <> ?`)
+        .run(input.turn.id, input.collapseIntoId);
+      q(
+        `UPDATE messages SET text = ?, attachments = ?, attachment_meta = ?, reasoning = ?, tokens_per_sec = ?, attempt_id = ? WHERE id = ?`,
+      ).run(
+        input.parts[0] ?? "",
+        input.attachments,
+        input.attachmentMeta,
+        input.reasoning,
+        input.tokensPerSec,
+        input.attemptId,
+        input.collapseIntoId,
+      );
+    } else {
+      // 最新轮按正常分条重插。只删水位以下的旧 assistant 行，保留本次候选已经落库的
+      // 工具卡；它们按 id 天然排在最终气泡之前。
+      q(`DELETE FROM messages WHERE turn_id = ? AND role = 'assistant' AND id <= ?`)
+        .run(input.turn.id, input.assistantWatermark);
+      for (let i = 0; i < input.parts.length; i += 1) {
+        const part = input.parts[i] ?? "";
+        insertMessage({
+          channel: input.turn.channel,
+          role: "assistant",
+          text: part,
+          turnId: input.turn.id,
+          contactId: input.contactId,
+          conversationId: input.conversationId,
+          attemptId: input.attemptId,
+          ...(i === 0 && input.reasoning !== null ? { reasoning: input.reasoning } : {}),
+          ...(i === 0 && input.attachments !== null ? { attachments: JSON.parse(input.attachments) as string[] } : {}),
+          ...(i === 0 && input.attachmentMeta !== null ? { attachmentMeta: JSON.parse(input.attachmentMeta) as MessageAttachmentMeta[] } : {}),
+          ...(i === 0 && input.tokensPerSec !== null ? { tokensPerSec: input.tokensPerSec } : {}),
+        });
+      }
+    }
+    syncVariantMeta(input.turn.id);
+    q(`UPDATE turns SET status = 'done', reply = ?, finished_at = ?,
+       active_attempt_id = NULL, active_attempt_meta = NULL WHERE id = ?`)
+      .run(input.reply, Date.now(), input.turn.id);
+  });
+  if (input.removedUserAttachments.length > 0) {
+    releaseMediaFiles(input.removedUserAttachments);
+  }
 }
 
 /**
@@ -317,7 +596,7 @@ export function setTurnVariant(turnId: string, index: number): { applied: boolea
   return withTx(() => {
     const turn = getTurn(turnId);
     if (!turn) throw new Error("处理单不存在");
-    if (turn.status === "running") throw new Error("这一轮还在生成中，先等它结束");
+    assertTurnIdle(turnId);
     if (turn.superseded_at !== null && turn.superseded_at !== undefined) {
       throw new Error("这一轮已被编辑取代，切换不了版本");
     }
@@ -597,9 +876,22 @@ export function getMessage(id: number): (MessageRow & { turn_id: string | null }
  * 返回受影响条数。
  */
 export function sweepStaleTurns(): number {
-  const result = q(`UPDATE turns SET status = 'failed', error = '服务重启时这一轮没有跑完，可重试', finished_at = ? WHERE status IN ('queued', 'running')`)
-    .run(Date.now());
-  return Number(result.changes);
+  const stale = q(
+    `SELECT id, active_attempt_id FROM turns WHERE status IN ('queued', 'running')`,
+  ).all() as Array<{ id: string; active_attempt_id: string | null }>;
+  const message = "服务重启时这一轮没有跑完，可重试";
+  for (const turn of stale) {
+    if (turn.active_attempt_id) {
+      discardTurnAttempt(turn.id, turn.active_attempt_id, "failed", message);
+    } else {
+      // 老库没有 attempt_id 时无法区分历史 canonical 与半成品，至少把状态解放出来。
+      q(
+        `UPDATE turns SET status = 'failed', reply = NULL, reasoning_draft = NULL, error = ?,
+           finished_at = ?, active_attempt_id = NULL, active_attempt_meta = NULL WHERE id = ?`,
+      ).run(message, Date.now(), turn.id);
+    }
+  }
+  return stale.length;
 }
 
 /** 状态页用的：最近若干条处理单，用于发现"卡住的处理"和"失败的处理"。offset 供翻页。 */
@@ -1401,6 +1693,8 @@ function capToolResult(value: unknown, toolName: string, budget: number = DEFAUL
  */
 type AgentLoopOptions = {
   signal?: AbortSignal;
+  /** 本次生成 attempt；工具卡实时落库时带上，失败/取消可按 attempt 精确清理。 */
+  attemptId?: string;
   /** 思考内容终态出口（多轮工具调用可能各带一段）：只给界面折叠用，绝不回灌进对话。 */
   onReasoning?: (text: string, tokens: number) => void;
   /** 思考流式出口：本次调用累计推理，和已完成轮次的推理拼成整轮实时草稿。 */
@@ -1439,7 +1733,7 @@ async function runAgentLoop(
 ): Promise<string> {
   const {
     signal, onReasoning, onReasoningDraft, onFiles, onChannelDeliveredFiles,
-    onAppEmoteFiles, onDraft, cancelIfAborted, assistantPermissionSnapshot,
+    onAppEmoteFiles, onDraft, cancelIfAborted, assistantPermissionSnapshot, attemptId,
   } = loopOptions;
   const base: ChatMessage[] = [{ role: "system", content: system }, ...history];
   // 温度：联系人设过就用联系人的，没设（-1）就留给 model.ts 的全局默认（0.8）。
@@ -1653,6 +1947,7 @@ async function runAgentLoop(
           kind: "tool",
           turnId: turn.id,
           contactId,
+          attemptId,
           // 必须跟着这一轮的会话：群轮次的过程卡要留在群里。缺省会落进联系人的主私聊
           // （见 insertMessage 的 `|| localConversationId`），于是群里看不到联系人查了什么，
           // 私聊反倒被外来的卡占满。
@@ -1728,12 +2023,15 @@ function stripToolReplay(messages: ChatMessage[]): ChatMessage[] {
 
 /** 改联系人的一条回复文本（不重新生成、不动后续）。返回 false = 这条不存在或不是有效回复。 */
 export function updateAssistantText(id: number, text: string): boolean {
+  const row = q(`SELECT turn_id FROM messages WHERE id = ? AND role = 'assistant' AND kind = 'chat' AND superseded_at IS NULL`)
+    .get(id) as { turn_id: string | null } | undefined;
+  if (!row) return false;
+  if (row.turn_id) assertTurnIdle(row.turn_id);
   const res = q(
     `UPDATE messages SET text = ? WHERE id = ? AND role = 'assistant' AND kind = 'chat' AND superseded_at IS NULL`,
   ).run(text, id);
   if (res.changes === 0) return false;
   // 手改的文字同步回版本存档里活跃的那份：不然用户改完一切正常，左右一切版本，手改就丢了。
-  const row = q(`SELECT turn_id FROM messages WHERE id = ?`).get(id) as { turn_id: string | null } | undefined;
   if (row?.turn_id) {
     const turn = getTurn(row.turn_id);
     const list = parseTurnVariants(turn?.variants);
@@ -1758,6 +2056,7 @@ export function updateUserMessageText(id: number, text: string): boolean {
   const row = q(`SELECT turn_id FROM messages WHERE id = ? AND role = 'user' AND superseded_at IS NULL`)
     .get(id) as { turn_id: string | null } | undefined;
   if (!row) return false;
+  if (row.turn_id) assertTurnIdle(row.turn_id);
   q(`UPDATE messages SET text = ? WHERE id = ?`).run(text, id);
   if (row.turn_id) q(`UPDATE turns SET text = ? WHERE id = ?`).run(text, row.turn_id);
   return true;
@@ -1955,19 +2254,22 @@ export function tokensPerSecForTurn(turnId: string, reply: string): number | nul
 
 export async function respondToTurn(
   turn: TurnRow,
-  opts: { isRetry?: boolean; collapseReply?: boolean; variants?: boolean } = {},
+  opts: { isRetry?: boolean; collapseReply?: boolean; variants?: boolean; attemptId?: string } = {},
 ): Promise<string> {
   const contactId = turn.contact_id ?? DEFAULT_CONTACT_ID;
   const conversationId = turn.conversation_id || localConversationId(contactId);
   const conversation = getConversation(conversationId);
   const attachments = parseAttachments(turn.attachments);
   const imageAttachments = parseImageAttachments(turn.attachments);
+  // 本次执行开始前已经存在的 assistant 行就是“当前可见回答”。重答只在成功提交时替换它，
+  // 失败/取消必须原样保留；水位同时用来区分本次新插入的候选工具卡与半成品。
+  const assistantWatermark = assistantMessageWatermark(turn.id);
+  const requestedAttemptId = opts.attemptId ?? randomUUID();
+  const currentAttemptId = (turn.active_attempt_id ?? null) || requestedAttemptId;
 
   // 单飞（barge-in）：同一联系人来了新消息 = 还在跑的旧轮被打断。
-  // abort 掉在飞的请求，旧轮在自己的 catch 里标 cancelled 收尾：不插任何 assistant 行、
-  // 不跑记忆抽取、reply 一起抹掉。
-  // 流式只喂草稿位（turns.reply），messages 里从来只有定稿，所以打断仍然没有"半截气泡"要解释——
-  // 所以打断不需要"半截文本要不要保留"这套机制。
+  // abort 掉在飞的请求，旧轮在自己的 catch 里标 cancelled 收尾：只清掉本次候选行，
+  // 不跑记忆抽取。若这是重答，原有 canonical 回答继续留在主线，不留下半截候选气泡。
   const controller = new AbortController();
   const prior = activeTurns.get(conversationId);
   // 按 controller 身份判断，不按 turnId：编辑/重试会让**同一个** turnId 再进来一次，
@@ -1982,27 +2284,32 @@ export async function respondToTurn(
   // `void (async () => …)()` 吞掉，这一轮**永远停在 queued**：
   // 前端轮询到天荒地老，界面上没有任何错误，只有重启（sweepStaleTurns）才清得掉。
   try {
+    if (!turn.active_attempt_id) {
+      // 首次发送没有 retryTurn/editAndRegenerate 预置状态，在这里补上唯一 attempt。
+      q(`UPDATE turns SET active_attempt_id = ?, active_attempt_meta = ? WHERE id = ?`)
+        .run(currentAttemptId, attemptMetaJson("send"), turn.id);
+    }
     for (const row of q(
       `SELECT id FROM turns WHERE contact_id = ? AND conversation_id = ? AND id <> ? AND status IN ('queued','running')`,
     ).all(contactId, conversationId, turn.id) as Array<{ id: string }>) {
-      q(`UPDATE turns SET status = 'cancelled', error = '被新消息打断', reply = NULL, reasoning_draft = NULL, finished_at = ? WHERE id = ?`)
-        .run(Date.now(), row.id);
+      const preservedReply = snapshotTurnVariant(row.id)?.texts.join("\n\n") ?? null;
+      q(`UPDATE turns SET status = 'cancelled', error = '被新消息打断', reply = ?, reasoning_draft = NULL, finished_at = ? WHERE id = ?`)
+        .run(preservedReply, Date.now(), row.id);
       emitTurn(contactId, conversationId, row.id, "cancelled");
       console.log(`[agent] turn ${row.id} 被别的进程打断（跨进程协作取消）`);
     }
   } catch (error) {
     const message = `启动失败：${error instanceof Error ? error.message : String(error)}`;
     try {
-      q(`UPDATE turns SET status = 'failed', error = ?, reply = NULL, reasoning_draft = NULL, finished_at = ? WHERE id = ?`)
-        .run(message, Date.now(), turn.id);
+      discardTurnAttempt(turn.id, currentAttemptId, "failed", message);
     } catch { /* 库本身连不上就没啥可做了，交给进程级兜底日志 */ }
     if (activeTurns.get(conversationId)?.turnId === turn.id) activeTurns.delete(conversationId);
     throw error;
   }
   activeTurns.set(conversationId, { turnId: turn.id, controller });
   // 打断可能落在三个位置：模型请求在飞、分条落库的间隙、或刚回完还没落库。
-  // 后两种 abort 杀不到任何东西，必须自己检查信号；取消时把已插的气泡清掉、草稿一起抹——
-  // cancelled 的轮在对话里不留痕迹，界面上那半截草稿也跟着作废（条件写让它之后再也写不进去）。
+  // 后两种 abort 杀不到任何东西，必须自己检查信号；取消时只撤水位之后的候选气泡与草稿，
+  // 水位以下的旧回答不受影响。
   const cancelIfAborted = (): boolean => {
     // 库侧也要看：跨进程的打断只能靠这个标记传达到这里。
     // 起跑时上面已经把这一轮写成 running，所以这里读到 cancelled 只可能是别人要求我们停，
@@ -2019,11 +2326,7 @@ export async function respondToTurn(
     const incumbent = activeTurns.get(conversationId);
     const reentered = incumbent !== undefined && incumbent.controller !== controller && incumbent.turnId === turn.id;
     if (!reentered) {
-      deleteAssistantMessagesForTurn(turn.id);
-      q(`UPDATE turns SET status = 'cancelled', error = '被新消息打断', reply = NULL, reasoning_draft = NULL, finished_at = ? WHERE id = ?`).run(
-        Date.now(),
-        turn.id,
-      );
+      discardTurnAttempt(turn.id, currentAttemptId, "cancelled", "被新消息打断");
       emitTurn(contactId, conversationId, turn.id, "cancelled");
       console.log(`[agent] turn ${turn.id} 已取消（被新消息打断）`);
     }
@@ -2031,8 +2334,19 @@ export async function respondToTurn(
   };
 
   try {
-    // 状态翻转也放进 try：万一 UPDATE 抛错，还能走下面的失败落库而不是黑洞。
-    q("UPDATE turns SET status = 'running', error = NULL, reply = NULL, reasoning_draft = NULL WHERE id = ?").run(turn.id);
+    // 状态翻转也放进 try，并用 attempt 做 CAS：queued 到 running 之间用户可能已经点了停止，
+    // 无条件 UPDATE 会把 cancelled 又覆盖回 running，生成体于是继续跑。
+    const started = q(
+      `UPDATE turns SET status = 'running', error = NULL, reply = NULL, reasoning_draft = NULL
+       WHERE id = ? AND status = 'queued' AND active_attempt_id = ?`,
+    ).run(turn.id, currentAttemptId);
+    if (Number(started.changes) === 0) {
+      if (getTurn(turn.id)?.status === "cancelled") {
+        discardTurnAttempt(turn.id, currentAttemptId, "cancelled", "被新消息打断");
+        emitTurn(contactId, conversationId, turn.id, "cancelled");
+      }
+      return "";
+    }
     emitTurn(contactId, conversationId, turn.id, "running");
     /**
      * 重答一条**较早**的轮次时，新回复必须留在它原来位置上。
@@ -2051,15 +2365,8 @@ export async function respondToTurn(
       ? ((q(`SELECT id FROM messages WHERE turn_id = ? AND role = 'assistant' AND kind = 'chat' ORDER BY id ASC LIMIT 1`)
         .get(turn.id) as { id: number } | undefined)?.id ?? null)
       : null;
-    if (opts.isRetry) {
-      // 版本化重答先把旧回复存进 turns.variants：必须赶在删除之前，晚了就没有可存的了。
-      if (opts.variants) ensureTurnVariants(turn.id);
-      if (collapseIntoId !== null) {
-        q(`DELETE FROM messages WHERE turn_id = ? AND role = 'assistant' AND id <> ?`).run(turn.id, collapseIntoId);
-      } else {
-        deleteAssistantMessagesForTurn(turn.id);
-      }
-    }
+    // 旧回复在候选生成期间继续留在 canonical 行：模型/工具失败时不需要回滚，
+    // 成功后由 commitTurnReply 用事务统一替换；较早轮次则沿用 collapseIntoId 原位更新。
     if (!turnHasUserMessage(turn.id)) {
       insertMessage({ channel: turn.channel, role: "user", text: turn.text, turnId: turn.id, contactId, conversationId, attachments, attachmentMeta: parseStoredAttachmentMeta(turn.attachment_meta) });
     }
@@ -2238,6 +2545,7 @@ export async function respondToTurn(
     const appEmoteFiles: string[] = [];
     const appEmoteMeta: MessageAttachmentMeta[] = [];
     const reply = await runAgentLoop(turn, system, history, {
+      attemptId: currentAttemptId,
       signal: controller.signal,
       onReasoning: (text) => { if (text.trim() !== "") reasoningParts.push(text.trim()); },
       onReasoningDraft: reasoningDraftWriter(turn.id, contactId, conversationId),
@@ -2285,63 +2593,45 @@ export async function respondToTurn(
     const parts = collapseIntoId !== null || getContact(contactId)?.features.splitReply === false
       ? [reply]
       : segmentReply(reply);
-    if (collapseIntoId !== null) {
-      // 整条写回原来那个气泡的位置（见上面 collapseIntoId 的说明），不分条、不延迟。
-      // 附件跟着一起重写：重答画了新图就换上新图，没画就该清掉旧图，不能留着上一版的。
-      // 元数据（表情 label / 语音时长转写）同理，跟着附件一起换。
-      q(`UPDATE messages SET text = ?, attachments = ?, attachment_meta = ?, reasoning = ?, tokens_per_sec = ? WHERE id = ?`)
-        .run(
-          reply,
-          bubbleImages.length > 0 ? JSON.stringify(bubbleImages) : null,
-          bubbleImages.length > 0 && bubbleMeta.length > 0 ? JSON.stringify(bubbleMeta) : null,
-          reasoning || null,
-          tokensPerSec,
-          collapseIntoId,
-        );
-    } else {
-      for (let i = 0; i < parts.length; i += 1) {
-        if (i > 0) {
-          await new Promise((r) => setTimeout(r, 450 + Math.floor(Math.random() * 750)));
-          // 延迟间隙是最容易漏的打断点：不检查的话旧轮会把剩下的气泡继续插进新对话里。
-          if (cancelIfAborted()) return "";
-        }
-        insertMessage({
-          channel: turn.channel, role: "assistant", text: parts[i] ?? "", turnId: turn.id, contactId, conversationId,
-          // 一轮只挂一处：第一条气泡带这段思考、这张图与生成速度，后面的气泡不重复显示
-          ...(i === 0 && reasoning !== "" ? { reasoning } : {}),
-          ...(i === 0 && bubbleImages.length > 0 ? { attachments: bubbleImages } : {}),
-          // 表情图带 label、语音带时长与转写：气泡标注 + 历史标记（联系人下一轮靠它记得发过哪张/说过哪句）都靠它。
-          ...(i === 0 && bubbleImages.length > 0 && bubbleMeta.length > 0 ? { attachmentMeta: bubbleMeta } : {}),
-          ...(i === 0 && tokensPerSec !== null ? { tokensPerSec } : {}),
-        });
-      }
+    if (cancelIfAborted()) return "";
+    const toolCardCount = (q(
+      `SELECT COUNT(*) AS c FROM messages
+       WHERE turn_id = ? AND attempt_id = ? AND role = 'assistant' AND kind = 'tool'`,
+    ).get(turn.id, currentAttemptId) as { c: number }).c;
+    if (reply.trim() === "" && bubbleImages.length === 0 && toolCardCount === 0) {
+      throw new ModelError({
+        code: "EMPTY_RESPONSE",
+        message: "模型返回了空内容",
+        status: null,
+        elapsedMs: 0,
+        url: "",
+        model: modelSettings.name,
+      });
     }
+    // 到这里候选已经完整生成。旧 canonical 一直没动，现在才在一个事务里提交：
+    // archive 旧版、写回/插入新气泡、同步版本元信息与 turn 状态同生共死。
+    commitTurnReply({
+      turn,
+      contactId,
+      conversationId,
+      reply,
+      parts,
+      attachments: bubbleImages.length > 0 ? JSON.stringify(bubbleImages) : null,
+      attachmentMeta: bubbleImages.length > 0 && bubbleMeta.length > 0 ? JSON.stringify(bubbleMeta) : null,
+      reasoning: reasoning || null,
+      tokensPerSec,
+      collapseIntoId,
+      assistantWatermark,
+      versioned: opts.variants === true || hasStoredTurnVariants(turn.id),
+      attemptId: currentAttemptId,
+      removedUserAttachments: parseAttemptMeta((q(`SELECT active_attempt_meta FROM turns WHERE id = ?`)
+        .get(turn.id) as { active_attempt_meta: string | null } | undefined)?.active_attempt_meta).removedUserAttachments ?? [],
+    });
     trimReasoningWindow(contactId);
     trimToolDetailWindow(contactId);
     // 工具往返的载荷同样按轮滚动清理：回放窗口只有几轮，几十轮前的 web_fetch 正文
     // 留在库里既不会被回放，又会让备份一天天变大（卡片行与工具名仍保留）。
     trimToolStore(contactId);
-    if (cancelIfAborted()) return "";
-    // 版本化重答收尾：把刚写完的这版追加进 turns.variants（被换下的那版已在起跑前存档）。
-    // 附件/元信息只挂第一颗气泡，与落库同一形状；重答旧轮时 parts 本就是整段一条。
-    // 非版本化回复也要落版本元信息：常驻的「1/1 + 生成入口」靠它渲染。
-    if (opts.variants) {
-      appendTurnVariant(
-        turn.id,
-        parts,
-        bubbleImages.length > 0 ? JSON.stringify(bubbleImages) : null,
-        bubbleImages.length > 0 && bubbleMeta.length > 0 ? JSON.stringify(bubbleMeta) : null,
-        reasoning || null,
-        tokensPerSec,
-      );
-    } else {
-      syncVariantMeta(turn.id);
-    }
-    q("UPDATE turns SET status = 'done', reply = ?, finished_at = ? WHERE id = ?").run(
-      reply,
-      Date.now(),
-      turn.id,
-    );
     emitTurn(contactId, conversationId, turn.id, "done");
     emitActivity(contactId);
 
@@ -2455,11 +2745,13 @@ export async function respondToTurn(
     // 原始字串甩到界面上。详细原因已由 model.ts 落进 model_calls 表，可通过 /api/logs 查看。
     const message = friendlyModelError(error, turn.id);
     const rawDetail = error instanceof Error ? error.message : String(error);
-    q("UPDATE turns SET status = 'failed', reasoning_draft = NULL, error = ?, finished_at = ? WHERE id = ?").run(
-      message,
-      Date.now(),
-      turn.id,
-    );
+    // 候选失败是“这一次没成”，不是“旧回答失效”。统一 discard 只清候选；
+    // turn 可以记失败供 UI 提示，但 reply 仍写出旧回答，编辑失败还会恢复编辑前用户内容。
+    try {
+      discardTurnAttempt(turn.id, currentAttemptId, "failed", message);
+    } catch (cleanupError) {
+      console.error(`[agent] turn ${turn.id} 失败后清理 attempt 出错：${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);
+    }
     emitTurn(contactId, conversationId, turn.id, "failed");
     console.error(`[agent] turn ${turn.id} 失败：${rawDetail}`);
     throw error;
@@ -2471,7 +2763,7 @@ export async function respondToTurn(
 }
 
 /**
- * 重试一轮失败的处理。已经写过的用户消息不会重复，上一条失败回复会被清掉。
+ * 重试一轮失败的处理。已经写过的用户消息不会重复；已有旧回答或版本存档时继续版本化重答。
  * 返回 false 表示这一轮不是失败态（无需重试）。
  */
 /** 该联系人最新一条**有效**处理单。
@@ -2494,32 +2786,40 @@ export async function retryTurn(turnId: string, opts: { regenerate?: boolean } =
   if (turn.superseded_at !== null && turn.superseded_at !== undefined) {
     throw new Error("这一轮已经被编辑取代了，不用重试");
   }
-  if (turn.status === "running") throw new Error("这一轮还在处理中，先等它结束");
+  if (turn.status === "running" || (turn.active_attempt_id !== null && turn.active_attempt_id !== undefined)) {
+    throw new Error("这一轮还在处理中，先等它结束");
+  }
   if (opts.regenerate) {
     if (turn.status !== "done") throw new Error("这一轮还没有正常回复，请用失败重试");
     if (!turn.contact_id) throw new Error("这一轮没有归属联系人，重答不了");
   } else if (turn.status === "done") {
     throw new Error("这一轮已经成功了，不用重试");
   }
-  // 任何一轮都能重答。区别只在写回哪里：
-  // 最新一轮按正常路径分条重插；较早的那轮必须写回它原来的气泡位置，
-  // 否则新回复会顺着自增 id 掉到整段对话末尾。
-  const collapseReply = opts.regenerate === true
+  // 只要这一轮已有可见回答或版本存档，本次就是版本化重答。失败后的“重试”不能走成
+  // 普通首答：否则 B 不进存档，下一次重答再基于旧 archive 追加，B 会被永久漏掉。
+  const hasCanonicalReply = hasCanonicalAssistantReply(turnId);
+  const versioned = opts.regenerate === true || hasCanonicalReply || hasStoredTurnVariants(turnId);
+  // 写回位置按旧 canonical 是否存在决定，而不是按入口按钮决定：较早轮次必须原位 UPDATE，
+  // 最新轮或真正没有旧回答的失败首答才按正常路径插入。
+  const collapseReply = hasCanonicalReply
     && !!turn.contact_id
     && !isLatestTurnOfContact(turn.contact_id, turnId);
+  const attemptId = randomUUID();
+  const attemptKind: AttemptKind = opts.regenerate ? "regenerate" : "retry";
 
   // 先把处理单同步打回 queued，再点火。
   // 不这么做的话，`POST /regenerate` 返回 200 时库里这一轮**还是上一次的 done**：
   // 前端 watch 第一拍就读到 done，当场收工——「正在回复」闪一下就灭，
   // 而真正的回复要一秒后才落地（实测：46ms regenerate → 55ms 就重绘收尾）。
   // respondToTurn 里只按 id 排除自己，标成 queued 不会被它自己的打断逻辑误杀。
-  q(`UPDATE turns SET status = 'queued', reply = NULL, reasoning_draft = NULL, error = NULL, finished_at = NULL WHERE id = ?`).run(turnId);
+  q(`UPDATE turns SET status = 'queued', reply = NULL, reasoning_draft = NULL, error = NULL, finished_at = NULL,
+     active_attempt_id = ?, active_attempt_meta = ? WHERE id = ?`)
+    .run(attemptId, attemptMetaJson(attemptKind), turnId);
   turn.status = "queued";
+  turn.active_attempt_id = attemptId;
 
-  // regenerate = 版本化重答：旧回复先存档、新回复追加为下一个版本（见 ensureTurnVariants /
-  // appendTurnVariant）。失败重试与编辑重答不是版本化重答：前者无话可存，后者上下文已变、
-  // 旧版本不再与这一轮对得上（editAndRegenerate 里清档）。
-  void respondToTurn(turn, { isRetry: true, collapseReply, variants: opts.regenerate === true }).catch(() => {
+  // 旧回复不在起跑前删除或归档；respondToTurn 成功时由 commitTurnReply 一次性提交。
+  void respondToTurn(turn, { isRetry: true, collapseReply, variants: versioned, attemptId }).catch(() => {
     // 失败已写进 turns.error，这里不再重复处理。
   });
   return true;
@@ -2531,15 +2831,16 @@ export async function retryTurn(turnId: string, opts: { regenerate?: boolean } =
  * 先在库里标 cancelled —— 跨进程时这是唯一的传达方式，跑着它的那个执行体会在
  * 下一个检查点让路（见 respondToTurn 里的 cancelIfAborted）；同进程再顺手 abort，
  * 把在飞的模型请求当场掐掉，不必等到检查点。
- * 两条路都汇到同一套取消收尾：删掉已插的气泡、不写回复、不跑记忆抽取。
+ * 两条路都汇到同一套取消收尾：只删本次候选气泡、保留已有 canonical 回答、不跑记忆抽取。
  * 返回 false = 这一轮已经结束（done/failed/已取消），没什么可停的。
  */
 export function cancelTurn(turnId: string): boolean {
   const turn = getTurn(turnId);
   if (!turn) return false;
+  const preservedReply = snapshotTurnVariant(turnId)?.texts.join("\n\n") ?? null;
   const changed = q(
-    `UPDATE turns SET status = 'cancelled', error = '已手动停止', reply = NULL, reasoning_draft = NULL, finished_at = ? WHERE id = ? AND status IN ('queued','running')`,
-  ).run(Date.now(), turnId);
+    `UPDATE turns SET status = 'cancelled', error = '已手动停止', reply = ?, reasoning_draft = NULL, finished_at = ? WHERE id = ? AND status IN ('queued','running')`,
+  ).run(preservedReply, Date.now(), turnId);
   const contactId = turn.contact_id;
   if (contactId) {
     const conversationId = turn.conversation_id || localConversationId(contactId);
@@ -2577,12 +2878,27 @@ function attachMessageToTurn(messageId: number, turnId: string): void {
  * 为什么顺手清 superseded_at：被编辑的这一轮是"当前正在跑的那一轮"，
  * 绝不能是失效状态——它一旦失效，状态页的"最近处理单"就查不到它了。
  */
-function resetTurnForEdit(turnId: string, text: string, attachments: string[]): void {
+function resetTurnForEdit(
+  turnId: string,
+  text: string,
+  attachments: string[],
+  attemptId: string,
+  previousText: string,
+  previousAttachments: string | null,
+  removedAttachments: string[],
+): void {
   // 附件必须跟着一起改：respondToTurn 重放图片读的是 turns.attachments，
   // 只改消息不改处理单，会出现「气泡里图变了、联系人看见的还是旧图」。
   q(
-    `UPDATE turns SET status = 'queued', reply = NULL, reasoning_draft = NULL, error = NULL, finished_at = NULL, superseded_at = NULL, text = ?, attachments = ? WHERE id = ?`,
-  ).run(text, attachments.length > 0 ? JSON.stringify(attachments) : null, turnId);
+    `UPDATE turns SET status = 'queued', reply = NULL, reasoning_draft = NULL, error = NULL, finished_at = NULL,
+       superseded_at = NULL, text = ?, attachments = ?, active_attempt_id = ?, active_attempt_meta = ? WHERE id = ?`,
+  ).run(
+    text,
+    attachments.length > 0 ? JSON.stringify(attachments) : null,
+    attemptId,
+    attemptMetaJson("edit", previousText, previousAttachments, removedAttachments),
+    turnId,
+  );
 }
 
 /**
@@ -2618,9 +2934,8 @@ export function editAndRegenerate(input: { messageId: number; text: string; atta
 
   const turnId = message.turn_id;
   const existing = turnId === null ? null : getTurn(turnId);
-  // 还在生成的那一轮不许编辑：下面的 resetTurnForEdit 会把它打回 queued 再跑一遍，
-  // 于是同一轮有两个执行体并发写回复（网页端 busyGuard 挡住了，第二个标签页/微信挡不住）。
-  if (existing?.status === "running") {
+  // 还在生成的那一轮不许编辑：否则同一轮有两个执行体并发写回复。
+  if (existing?.status === "running" || (existing?.active_attempt_id !== null && existing?.active_attempt_id !== undefined)) {
     throw new Error("这一轮还在生成，先等它结束——或者直接发一句新的把它打断");
   }
 
@@ -2631,25 +2946,25 @@ export function editAndRegenerate(input: { messageId: number; text: string; atta
   const attachmentsJson = input.attachments === undefined
     ? undefined
     : (newUrls.length > 0 ? JSON.stringify(newUrls) : null);
-  updateMessageText(input.messageId, input.text, attachmentsJson);
+  const removedUrls = oldUrls.filter((url) => !newUrls.includes(url));
+  const previousAttachments = oldUrls.length > 0 ? JSON.stringify(oldUrls) : null;
+  const attemptId = randomUUID();
 
-  // 旧回复不在这里删：respondToTurn 的 isRetry 块会先把它存进版本存档再删除——
-  // 与重新生成同一套时序，提前删就没有可存的了。下游轮次一行都不动。
   let target = turnId;
   if (target === null || existing === null) {
     target = randomUUID();
-    createTurn({ id: target, channel: "web", text: input.text, contactId: message.contact_id ?? DEFAULT_CONTACT_ID, attachments: newUrls });
-    // 必须把这条消息认领到新处理单上。否则 respondToTurn 里的 turnHasUserMessage()
-    // 会以为这一轮还没有用户消息，于是又插一条一模一样的进来 ——
-    // 用户会看到自己刚改的那句话变成了两条。
-    // （什么时候会遇到：编辑历史遗留的消息，比如导入的、或早期版本写下的，它们没有 turn_id。）
-    attachMessageToTurn(input.messageId, target);
+    withTx(() => {
+      createTurn({ id: target!, channel: "web", text: input.text, contactId: message.contact_id ?? DEFAULT_CONTACT_ID, attachments: newUrls });
+      attachMessageToTurn(input.messageId, target!);
+      updateMessageText(input.messageId, input.text, attachmentsJson);
+      resetTurnForEdit(target!, input.text, newUrls, attemptId, message.text, previousAttachments, removedUrls);
+    });
   } else {
-    resetTurnForEdit(target, input.text, newUrls);
+    withTx(() => {
+      updateMessageText(input.messageId, input.text, attachmentsJson);
+      resetTurnForEdit(target!, input.text, newUrls, attemptId, message.text, previousAttachments, removedUrls);
+    });
   }
-
-  // 编辑里删掉的图：确认全库再无引用后落盘回收，与删消息共用同一套 GC。
-  releaseMediaFiles(oldUrls.filter((u) => !newUrls.includes(u)));
 
   const turn = getTurn(target);
   if (turn) {
@@ -2658,7 +2973,7 @@ export function editAndRegenerate(input: { messageId: number; text: string; atta
     // variants=true 让旧回复进版本存档、新回复成为下一个可切换的版本。
     const contactId = turn.contact_id ?? DEFAULT_CONTACT_ID;
     const collapseReply = !!turn.contact_id && !isLatestTurnOfContact(contactId, target);
-    void respondToTurn(turn, { isRetry: true, collapseReply, variants: true }).catch(() => {
+    void respondToTurn(turn, { isRetry: true, collapseReply, variants: true, attemptId }).catch(() => {
       // 失败已写进 turns.error，前端轮询 /api/turn/:id 能看到。
     });
   }
@@ -2679,7 +2994,9 @@ export function editAndRegenerate(input: { messageId: number; text: string; atta
 export function retractMessage(messageId: number): { messageId: number } {
   const message = getMessage(messageId);
   if (!message) throw new Error("这条消息不存在");
+  if (message.role !== "user") throw new Error("只能撤回自己发出的消息；assistant 回复请用编辑、重新生成或删除");
   if (message.superseded_at !== null) throw new Error("这条已经不在对话里了");
+  if (message.turn_id) assertTurnIdle(message.turn_id);
 
   q(`UPDATE messages SET superseded_at = ?, superseded_kind = 'retract' WHERE id = ?`).run(
     Date.now(),
@@ -2703,6 +3020,9 @@ export function retractMessage(messageId: number): { messageId: number } {
  * 并且把"和撤回有什么区别"讲给用户听。
  */
 export function deleteMessage(messageId: number): { messages: number; turns: number } {
+  const message = getMessage(messageId);
+  if (!message) throw new Error("这条消息不存在");
+  if (message.turn_id) assertTurnIdle(message.turn_id);
   const urls = mediaUrlsOfDeletion(messageId);
   const out = withTx(() => deleteMessageInner(messageId));
   releaseMediaFiles(urls); // 事务提交后再回收，回滚时图片不会跟着丢

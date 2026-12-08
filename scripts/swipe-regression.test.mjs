@@ -36,12 +36,19 @@ const mediaSrc = readFileSync("src/media/media.ts", "utf8");
 assert(dbSrc.includes('ensureColumn("turns", "variants"'), "turns 表要有 variants 存档列");
 assert(dbSrc.includes('ensureColumn("turns", "variant_index"'), "turns 表要有活跃版本指针");
 assert(dbSrc.includes('ensureColumn("messages", "variant_count"'), "messages 表要有版本计数列");
+assert(dbSrc.includes('ensureColumn("messages", "attempt_id"'), "消息要有生成 attempt 身份，崩溃后才能精确清理候选");
+assert(dbSrc.includes('ensureColumn("turns", "active_attempt_id"'), "turns 要有当前生成 attempt");
+assert(dbSrc.includes('ensureColumn("turns", "active_attempt_meta"'), "turns 要有编辑回滚元信息");
 assert(dbSrc.includes("存量回复补齐版本元信息"), "存量回复要有 1/1 元信息回填，老对话才有常驻切换条");
-assert(/\} else \{\r?\n\s*syncVariantMeta\(turn\.id\);/.test(agentSrc),
-  "普通回复也要落版本元信息（常驻 1/1 + 生成入口）");
+assert(agentSrc.includes("syncVariantMeta(input.turn.id);"),
+  "普通回复也要经成功提交点落版本元信息（常驻 1/1 + 生成入口）");
 assert(/MESSAGE_COLUMNS = "[^"]*variant_index, variant_count/.test(agentSrc), "下发列白名单必须带版本字段，否则 /api/messages 看不见");
 assert(/export function setTurnVariant/.test(agentSrc), "切换入口要导出给路由");
-assert(/variants: opts\.regenerate === true/.test(agentSrc), "retryTurn 必须把版本旗标传进 respondToTurn");
+assert(/variants: versioned/.test(agentSrc), "retryTurn 必须把版本旗标传进 respondToTurn");
+assert(/const versioned = opts\.regenerate === true \|\| hasCanonicalReply \|\| hasStoredTurnVariants\(turnId\)/.test(agentSrc),
+  "已有 canonical 或旧存档的失败重试也必须继续版本化，不能退回普通首答");
+assert(!agentSrc.includes("ensureTurnVariants(turn.id)"),
+  "生成链不得在模型调用前提前归档/删除旧回答");
 // 编辑（改后重聊）= 版本式重答：不再作废后续、不再清存档，旧回复进版本条。
 const editFn = agentSrc.slice(
   agentSrc.indexOf("export function editAndRegenerate"),
@@ -51,9 +58,13 @@ assert(editFn.length > 0, "editAndRegenerate 函数应存在");
 assert(!editFn.includes("supersedeAfter") && !agentSrc.includes("function supersedeAfter"),
   "作废式编辑（supersedeAfter）已由版本式重答取代，函数应删除");
 assert(!editFn.includes("deleteAssistantMessagesForTurn"),
-  "编辑路径不得提前硬删旧回复：存档在 respondToTurn 里做，提前删就没有可存的了");
-assert(/respondToTurn\(turn, \{ isRetry: true, collapseReply, variants: true \}\)/.test(editFn),
+  "编辑路径不得提前硬删旧回复：旧行要保留到成功事务提交");
+assert(/respondToTurn\(turn, \{ isRetry: true, collapseReply, variants: true, attemptId \}\)/.test(editFn),
   "编辑重答必须带 variants: true，走与重新生成同一套版本存档");
+assert(/function discardTurnAttempt/.test(agentSrc) && /sweepStaleTurns[\s\S]*discardTurnAttempt/.test(agentSrc),
+  "失败/取消/重启必须复用同一个 attempt 丢弃出口");
+assert(/m\.role === "user" &&[\s\S]*item\("撤回"/.test(menuSrc),
+  "撤回只对用户消息开放；assistant 回复用编辑/重生成/删除");
 // 媒体引用收口必须认 turns.variants：旧版本回复的图片只住在存档 JSON 里，
 // 不认的话孤儿清扫会把它们删掉，切回旧版本整版裂图。
 assert(/in_variants/.test(mediaSrc), "releaseMediaFiles 引用探测必须覆盖 turns.variants");
@@ -70,6 +81,13 @@ assert(/variantCount >= 1/.test(rowSrc), "版本条要常驻（1/1 也显示）�
 assert(/changeVariant/.test(viewSrc) && viewSrc.includes("onVariantChange={changeVariant}"), "聊天页要接上切换回调");
 assert(/onVariantGenerate/.test(rowSrc) && viewSrc.includes("onVariantGenerate={doRegenerate}"),
   "版本条右位（已是最新版本时）要提供重新生成入口，不能灰着");
+const regenFn = viewSrc.slice(
+  viewSrc.indexOf("const doRegenerate = useCallback"),
+  viewSrc.indexOf("const changeVariant = useCallback"),
+);
+assert(regenFn.length > 0, "doRegenerate 函数应存在");
+assert(!regenFn.includes('setMsgs((prev) => prev.filter((x) => x.turn_id !== tid || x.role !== "assistant"))'),
+  "重新生成接受后不得乐观删除旧气泡：失败时服务端保持旧回答，前端也要等 done 再重绘");
 assert(/\(a\.variant_index \?\? 0\) === \(b\.variant_index \?\? 0\)/.test(viewSrc),
   "sameRow 必须比较版本字段，否则切换后 memo 挡住不重绘");
 assert(/旧版本保留可切换/.test(menuSrc), "菜单提示要说清旧版本会保留");

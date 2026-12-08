@@ -37,6 +37,10 @@ export type TurnRow = {
   variants?: string | null;
   /** 当前选中的版本序号（0 = 最初版本）。 */
   variant_index?: number | null;
+  /** 正在跑的生成 attempt；非空时这一轮不允许删除/撤回/编辑/切版本。 */
+  active_attempt_id?: string | null;
+  /** attempt 的恢复信息（kind、编辑前用户文本/附件）的 JSON 字符串。 */
+  active_attempt_meta?: string | null;
 };
 
 export function getTurn(id: string): TurnRow | null {

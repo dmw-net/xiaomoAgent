@@ -353,11 +353,14 @@ body[data-pet="1"] {
   outline-offset: -2px;
 }
 
-/* 内嵌菜单：背板 portal 到 body 盖满视口，菜单卡片悬在角色中心。 */
+/* 内嵌菜单：背板 portal 到 body 盖满视口，菜单卡片悬在角色中心。
+   portal 浮层不与宿主（.pet-root.is-inline 的 --z-pet）共享层叠上下文：
+   用宿主档会被主界面 pop(41)/menu(60)/dialog(79) 盖住——菜单点了没反应/被遮挡。
+   档位按全局最高宿主取，菜单须盖过对话框与抽屉，故用 --z-chat-pop。 */
 .pet-menu-backdrop.is-inline {
   position: fixed;
   inset: 0;
-  z-index: var(--z-pet);
+  z-index: var(--z-chat-pop);
   background: transparent;
 }
 

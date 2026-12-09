@@ -18,6 +18,16 @@ const petWindow = readFileSync("frontend/src/lib/pet-window.ts", "utf8");
 const petSection = readFileSync("frontend/src/features/settings/PetSection.tsx", "utf8");
 const petCss = readFileSync("frontend/src/styles/pet.css", "utf8");
 const petShell = readFileSync("src-tauri/src/lib.rs", "utf8");
+const mainEntry = readFileSync("frontend/src/main.tsx", "utf8");
+
+// ── 启动召唤：存档位置必须按当前屏幕钳制，口径与 PetView 一致 ──
+// 换屏/旧分辨率存下的 x/y 直接下发会让窗口开在屏外：页面还没加载，
+// PetView 的自愈 clamp 救不了启动时就在屏外的窗——表现就是「桌宠不显示」。
+assert(!mainEntry.includes("window.screen?.availWidth"), "召唤默认位应与 PetView 同用整屏口径，不能用被任务栏截短的 availWidth");
+assert(!mainEntry.includes("window.screen?.availHeight"), "召唤默认位不应使用 availHeight");
+assert(mainEntry.includes("window.screen?.width"), "召唤默认位应使用整屏宽度");
+assert(mainEntry.includes("Math.min(Math.max(12, savedX)"), "存档 X 必须钳进当前屏幕，防止窗口开在屏外不显示");
+assert(mainEntry.includes("Math.min(Math.max(12, savedY)"), "存档 Y 必须钳进当前屏幕，防止窗口开在屏外不显示");
 
 // ── 独立窗活动边界：使用整块屏幕，而不是被任务栏缩短的工作区 ──
 assert(petView.includes("const screenWidth = window.screen?.width"), "桌宠横向活动范围应覆盖完整屏幕宽度");
@@ -145,7 +155,27 @@ assert(
   !petView.includes("top: Math.max(160, Math.round(settings.size * PET_HEIGHT_RATIO / 2))"),
   "独立窗菜单应相对扩展后的窗口居中，不得用原桌宠体型算菜单位置",
 );
-assert(petCss.includes(".pet-menu {\n  position: absolute;\n  left: 50%;\n  top: 50%"), "独立窗菜单应相对窗口视口居中");
+// 仓库文件是 CRLF，断言按行做空白归一化，避免换行符差异造成假红/假绿。
+const cssLines = petCss.split(/\r?\n/).map((line) => line.trim());
+const menuCentered = (() => {
+  const at = cssLines.indexOf(".pet-menu {");
+  return at >= 0 && cssLines[at + 1] === "position: absolute;"
+    && cssLines[at + 2] === "left: 50%;" && cssLines[at + 3] === "top: 50%;";
+})();
+assert(menuCentered, "独立窗菜单应相对窗口视口居中");
+
+// ── 内嵌菜单：portal 到 body 的层叠档位按全局最高宿主取 ──
+// 宿主 .pet-root.is-inline 是 --z-pet(8)，若背板沿用该档，主界面 pop(41)/
+// menu(60)/dialog(79) 会盖住菜单——右键「被遮挡/点了没反应」。
+{
+  const at = cssLines.findIndex((line) => line === ".pet-menu-backdrop.is-inline {");
+  assert(at >= 0, "应存在内嵌菜单背板规则");
+  const zLine = cssLines.slice(at, at + 6).find((line) => line.startsWith("z-index:")) ?? "";
+  assert(
+    zLine.includes("var(--z-chat-pop)"),
+    "内嵌菜单背板 portal 到 body，须用 --z-chat-pop 全局档盖过主界面弹层/对话框，不能用宿主 --z-pet",
+  );
+}
 assert(
   petCss.includes("--pet-size: min(var(--pet-preferred-size), 100vw, calc(100vh / var(--pet-height-ratio)))"),
   "独立窗体型必须同时按实际视口宽高收缩，不能把角色绘制到 WebView 边界之外",
@@ -156,7 +186,11 @@ assert(
   petCss.includes("top: max(0px, calc(var(--pet-box-height) - var(--pet-size) * var(--pet-bubble-bottom) - var(--pet-bubble-height)))"),
   "独立窗气泡必须限制在窗口内，避免短视口裁掉整行文字",
 );
-assert(!petCss.includes(".pet-root.is-inline {\n  --pet-size: min("), "独立窗缩放不应改变内嵌桌宠体型");
+const inlineNoScale = (() => {
+  const at = cssLines.indexOf(".pet-root.is-inline {");
+  return at < 0 || !cssLines[at + 1]?.startsWith("--pet-size: min(");
+})();
+assert(inlineNoScale, "独立窗缩放不应改变内嵌桌宠体型");
 
 // ── 壳层 show 复用旧窗路径必须无条件 nudge ──
 // hide→show 后 WebView2 合成错位（角色被裁边、像「显示不全」），而 set_size/set_position

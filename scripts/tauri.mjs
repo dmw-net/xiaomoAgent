@@ -76,6 +76,17 @@ if (args.includes("build")) {
     `--remap-path-prefix=${withSep(root)}=/src/`,
   ];
   childEnv.RUSTFLAGS = [process.env.RUSTFLAGS ?? "", ...remap].filter(Boolean).join(" ").trim();
+
+  // 限制 cargo 编译并发：12 核机器默认开 12 个 rustc，Tauri 全量重编时每个吃
+  // 数百 MB～1GB，可用内存不足就让 rustc 崩在 "memory allocation failed" /
+  // STATUS_STACK_BUFFER_OVERRUN，留下半截 rmeta，连带报 E0462/E0463
+  // （found staticlib instead of rlib / can't find crate）——那些都是 OOM 的
+  // 连带伤害，不是依赖冲突。降到 3 个 job：本机实测 5GB 可用内存即可跑完。
+  // 允许环境变量覆盖（CI/大内存机器可自行调高），命令行的 -j 优先于环境变量。
+  if (!process.env.CARGO_BUILD_JOBS && !args.some((a) => a === "-j" || a === "--jobs")) {
+    childEnv.CARGO_BUILD_JOBS = "3";
+    console.log("[tauri.mjs] 未指定 CARGO_BUILD_JOBS，自动限制为 3 个编译任务（避免 rustc OOM）");
+  }
 }
 
 const result = spawnSync(cli, args, { stdio: "inherit", env: childEnv });

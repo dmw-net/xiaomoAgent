@@ -16,6 +16,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { config } from "../core/config.ts";
+import { kvGet, kvSet } from "../core/db.ts";
 import { applyOnebotSettings } from "./qq-onebot.ts";
 import { qq, qqUsesBackend } from "./qq.ts";
 import { logModelCall } from "../core/logs.ts";
@@ -36,6 +37,10 @@ export type NapcatStatus = {
   installed: boolean;
   running: boolean;
   loggedIn: boolean;
+  /** 用户是否允许启动小茉时自动恢复托管 NapCat。 */
+  autoStart: boolean;
+  /** 是否已经成功登录过并记住账号；没记住账号时自动拉起只会弹二维码。 */
+  rememberedLogin: boolean;
   /** 登录阶段（waiting_qrcode / ready 等），界面决定显示二维码还是账号卡。 */
   phase: string;
   /** 首次登录用的二维码链接（txz.qq.com…），前端渲染成图。 */
@@ -44,6 +49,44 @@ export type NapcatStatus = {
   nickname: string;
   error: string;
 };
+
+const AUTOSTART_KV = "qq.napcat.autostart";
+let autostartInFlight = false;
+let lastAutostartError = "";
+
+/** 默认开启：存量用户升级后保持原来的自动恢复体验；真正是否拉起仍由
+ * 「安装过 + 记住登录 + 有联系人实际走 OneBot」共同决定。 */
+export function napcatAutoStartEnabled(): boolean {
+  const saved = kvGet(AUTOSTART_KV);
+  return saved === null ? true : saved !== "0";
+}
+
+export function setNapcatAutoStart(enabled: boolean): boolean {
+  kvSet(AUTOSTART_KV, enabled ? "1" : "0");
+  return enabled;
+}
+
+/** 自启动的唯一判据。做成纯函数，供启动入口和回归测试共用。 */
+export type NapcatAutoStartFacts = {
+  installed: boolean;
+  autoStartEnabled: boolean;
+  rememberedLogin: boolean;
+  hasEffectiveOneBotContact: boolean;
+};
+
+export function shouldAutoStartNapcat(facts: NapcatAutoStartFacts): boolean {
+  return facts.installed && facts.autoStartEnabled && facts.rememberedLogin && facts.hasEffectiveOneBotContact;
+}
+
+/** WebUI 或 OneBot 任一有响应就说明托管进程已经活着，避免启动竞态重复 spawn。 */
+async function napcatResponding(): Promise<boolean> {
+  try {
+    const response = await fetch(`${WEBUI_ORIGIN}/api/base/GetNapCatVersion`, { signal: AbortSignal.timeout(2000) });
+    if (response.status > 0) return true;
+  } catch { /* 连不上再查 OneBot 端口 */ }
+  const viaOb = await obLoginInfo();
+  return viaOb.uin !== "";
+}
 
 /** WebUI 的访问令牌：首启时 NapCat 生成，落在 webui.json。 */
 function readWebuiToken(): string {
@@ -92,12 +135,14 @@ async function obLoginInfo(): Promise<{ uin: string; nickname: string }> {
 export async function napcatStatus(): Promise<NapcatStatus> {
   const out: NapcatStatus = {
     installed: existsSync(shellFile("napcat.mjs")),
-    running: false, loggedIn: false, phase: "", qrUrl: "", uin: "", nickname: "", error: "",
+    running: false, loggedIn: false,
+    autoStart: napcatAutoStartEnabled(), rememberedLogin: readAutoLoginAccount() !== "",
+    phase: "", qrUrl: "", uin: "", nickname: "", error: lastAutostartError,
   };
   // 先探 OneBot 通道：通了就什么都不用做（自备/托管都算数）。
   const viaOb = await obLoginInfo();
   if (viaOb.uin !== "") {
-    out.running = true; out.loggedIn = true;
+    out.running = true; out.loggedIn = true; lastAutostartError = "";
     out.uin = viaOb.uin; out.nickname = viaOb.nickname;
     // 扫码完成后 HTTP 通道会先恢复，状态探测走这条快路径；仍要把新号落成自动登录。
     if (readAutoLoginAccount() !== out.uin) {
@@ -114,6 +159,7 @@ export async function napcatStatus(): Promise<NapcatStatus> {
   const cred = await napcatCredential(token);
   if (cred === null) return out;
   out.running = true;
+  lastAutostartError = "";
   const status = await webuiApi("/QQLogin/CheckLoginStatus", {}, cred);
   if (status === null) return out;
   out.phase = String(status.loginPhase ?? "");
@@ -306,22 +352,38 @@ function persistAutoLoginAccount(uin: string): void {
   } catch { /* 写不进就算了，大不了下次再扫 */ }
 }
 
-// ── 开机随小茉自动拉起 ───────────────────────────────────────────
-// 托管 NapCat 装好后（自动登录已记住），小茉每次启动顺带把它拉起来——
-// 用户关机重开不应该再点一次「启动 NapCat」。已在跑就什么都不做。
-export function autostartNapcatIfInstalled(): void {
-  if (!existsSync(shellFile("launcher.bat"))) return;
+// ── 开机随小茉自动恢复 ─────────────────────────────────────────
+// 只恢复用户已经明确配置过的托管通道：装过、登录过、允许自动恢复，且至少
+// 一位联系人当前实际走 OneBot。已在跑就什么都不做；启动失败留给状态面板。
+export function autostartNapcatIfInstalled(hasEffectiveOneBotContact: boolean): void {
+  const facts: NapcatAutoStartFacts = {
+    installed: existsSync(shellFile("launcher.bat")),
+    autoStartEnabled: napcatAutoStartEnabled(),
+    rememberedLogin: readAutoLoginAccount() !== "",
+    hasEffectiveOneBotContact,
+  };
+  if (!shouldAutoStartNapcat(facts) || autostartInFlight) return;
+  autostartInFlight = true;
   void (async () => {
     try {
-      const response = await fetch(`${WEBUI_ORIGIN}/api/base/GetNapCatVersion`, { signal: AbortSignal.timeout(2000) });
-      if (response.ok) { console.log("[napcat] 已在运行，跳过自动拉起"); return; }
-    } catch { /* 连不上 = 没在跑，继续拉起 */ }
-    try {
+      if (await napcatResponding()) {
+        lastAutostartError = "";
+        console.log("[napcat] 已在运行，跳过自动恢复");
+        return;
+      }
       const child = spawn("cmd", ["/c", "launcher.bat"], { cwd: napcatDir(), detached: true, stdio: "ignore", windowsHide: true });
+      child.once("error", (error) => {
+        lastAutostartError = error instanceof Error ? error.message : String(error);
+        console.warn("[napcat] 自动恢复失败：", lastAutostartError);
+      });
       child.unref();
-      console.log("[napcat] 已随小茉自动拉起（自动登录会在几秒后接管）");
+      lastAutostartError = "";
+      console.log("[napcat] 已随小茉自动恢复（自动登录会在几秒后接管）");
     } catch (error) {
-      console.warn("[napcat] 自动拉起失败：", error instanceof Error ? error.message : String(error));
+      lastAutostartError = error instanceof Error ? error.message : String(error);
+      console.warn("[napcat] 自动恢复失败：", lastAutostartError);
+    } finally {
+      autostartInFlight = false;
     }
   })();
 }

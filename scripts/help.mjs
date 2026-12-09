@@ -48,7 +48,7 @@ const GROUPS = [
 const INTERNAL = [
   "manifest", "verify:staged", "stage-sidecar", "bundle:backend", "cjk:test",
   "verify:bundle", "tauri", "fe:build", "typecheck", "start", "desktop",
-  "hooks:test", "proactive:once",
+  "hooks:test", "proactive:once", "test:napcat",
 ];
 
 const missing = [];

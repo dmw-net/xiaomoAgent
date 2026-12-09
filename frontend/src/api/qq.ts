@@ -82,6 +82,8 @@ export function fetchOneBotStatus(): Promise<OneBotLoginInfo> {
 /** 小茉托管的 NapCat 状态（一键安装/启动的轮询源）。 */
 export type NapcatStatus = {
   installed: boolean; running: boolean; loggedIn: boolean;
+  /** 启动小茉时是否允许自动恢复；以及是否已经记住过登录账号。 */
+  autoStart: boolean; rememberedLogin: boolean;
   phase: string; qrUrl: string; uin: string; nickname: string; error: string;
 };
 export function fetchNapcatStatus(): Promise<NapcatStatus> {
@@ -91,6 +93,11 @@ export function fetchNapcatStatus(): Promise<NapcatStatus> {
  *  这些动作天然慢，必须放宽前端 10 秒默认超时，否则按钮永远"请求超时"。 */
 export function napcatAction(action: "install" | "start" | "relogin"): Promise<{ ok: boolean; error: string; needsQr?: boolean }> {
   return postJson("/api/qq/napcat", { action }, 240_000);
+}
+
+/** 持久化“随小茉自动恢复”开关；不会立刻启停 NapCat。 */
+export function setNapcatAutoStart(enabled: boolean): Promise<{ ok: boolean; autoStart: boolean; error: string }> {
+  return postJson("/api/qq/napcat", { action: "set-autostart", enabled });
 }
 
 /** 协议端连接设置：HTTP 出站地址 / forward WS / 令牌（令牌不回传，只有 hasToken）。 */

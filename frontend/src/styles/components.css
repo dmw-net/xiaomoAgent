@@ -2912,6 +2912,8 @@ input[type="range"]:focus-visible { outline: 2px solid var(--focus-ring); outlin
   min-height: 62px; padding: var(--space-3) 0;
 }
 .qq-setting-row + .qq-setting-row { border-top: 1px solid var(--border); }
+/* 离线引导里的独立偏好组：它跟步骤列表同列，不再叠默认的 margin-top。 */
+.ob-autostart-list { margin-top: 0; }
 .qq-setting-copy { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 2px; }
 .qq-setting-copy strong { color: var(--text); font-size: var(--text-note); font-weight: 600; }
 .qq-setting-copy small { color: var(--text-muted); font-size: var(--text-aux); line-height: 1.45; }

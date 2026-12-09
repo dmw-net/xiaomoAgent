@@ -52,6 +52,7 @@ export function QQSection({ contactId }: { contactId: string }): JSX.Element {
   /** 小茉托管的 NapCat：一键安装/启动/登录的状态源与动作入口。 */
   const [napcat, setNapcat] = useState<qqApi.NapcatStatus | null>(null);
   const [napcatBusy, setNapcatBusy] = useState<"install" | "start" | "relogin" | null>(null);
+  const [napcatAutoBusy, setNapcatAutoBusy] = useState(false);
   const [napcatNote, setNapcatNote] = useState("");
   const [napcatQr, setNapcatQr] = useState("");
   const [napcatProbeTick, setNapcatProbeTick] = useState(0);
@@ -203,6 +204,48 @@ export function QQSection({ contactId }: { contactId: string }): JSX.Element {
     }
   };
 
+  /** 自动恢复是持久偏好：只改下次启动行为，不在当前进程里偷偷启停。 */
+  const setNapcatAuto = async (next: boolean): Promise<void> => {
+    if (napcatAutoBusy) return;
+    setNapcatAutoBusy(true); setNapcatNote("");
+    try {
+      const r = await qqApi.setNapcatAutoStart(next);
+      if (!alive.current) return;
+      setNapcat((prev) => (prev === null ? prev : { ...prev, autoStart: r.autoStart }));
+      setNapcatNote(next
+        ? "已开启：启动小茉时若 NapCat 离线会自动恢复。"
+        : "已关闭自动恢复；下次启动不会拉起 NapCat。");
+    } catch (e: unknown) {
+      if (alive.current) setNapcatNote(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (alive.current) setNapcatAutoBusy(false);
+    }
+  };
+
+  /** 自动恢复开关：装过托管版才出现；没记住登录账号前不可开启。 */
+  const napcatAutoStartRow = (nc: qqApi.NapcatStatus | null): JSX.Element | null => {
+    if (nc === null || !nc.installed) return null;
+    return (
+      <div className="qq-setting-row">
+        <span className="qq-setting-copy">
+          <strong>随小茉自动恢复</strong>
+          <small>
+            {!nc.rememberedLogin
+              ? "首次扫码登录成功后可用；没有记住账号时不会自动弹二维码。"
+              : nc.autoStart
+                ? "启动时若 NapCat 离线会自动拉起；可能请求管理员权限。"
+                : "启动小茉时不会自动拉起 NapCat。"}
+          </small>
+        </span>
+        <ToggleSwitch
+          ariaLabel="随小茉自动恢复 NapCat"
+          checked={nc.autoStart}
+          disabled={!nc.rememberedLogin || napcatAutoBusy}
+          onChange={(next) => { void setNapcatAuto(next); }} />
+      </div>
+    );
+  };
+
   /** 托管 NapCat 二维码：拿登录链接渲染成图，首次登录让用户扫一下。 */
   const [napcatQrDataUrl, setNapcatQrDataUrl] = useState("");
   useEffect(() => {
@@ -259,6 +302,9 @@ export function QQSection({ contactId }: { contactId: string }): JSX.Element {
         ) : (
           <>
             <ChannelSteps steps={obSteps} label="NapCat 连接步骤" />
+            {nc.installed && (
+              <div className="qq-settings-list ob-autostart-list">{napcatAutoStartRow(nc)}</div>
+            )}
             {!nc.installed ? (
               <div className="wx-actions">
                 <button type="button" className="primary sm" disabled={napcatBusy !== null}
@@ -1256,6 +1302,7 @@ export function QQSection({ contactId }: { contactId: string }): JSX.Element {
               <ToggleSwitch ariaLabel="允许主动发送" checked={binding.proactive} disabled={busy}
                 onChange={(next) => { void patchFlags({ proactive: next }); }} />
             </div>
+            {backend === "onebot" && napcatAutoStartRow(napcat)}
           </div>
           <div className="qq-settings-danger">
             <div className="qq-setting-copy">

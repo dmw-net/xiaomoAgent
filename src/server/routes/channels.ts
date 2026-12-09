@@ -7,7 +7,7 @@
 
 import { qq, applyQQBackend, qqBackend, qqBackendFor, qqBackendSaved, qqBackendSavedFor, qqUsesBackend, saveQQBackend, saveQQBackendForContact } from "../../channels/qq.ts";
 import { upsertOneBotAccount, onebotLoginInfo, onebotSettings, applyOnebotSettings } from "../../channels/qq-onebot.ts";
-import { napcatStatus, installNapcat, startNapcat, reloginNapcat } from "../../channels/napcat.ts";
+import { napcatStatus, installNapcat, startNapcat, reloginNapcat, setNapcatAutoStart } from "../../channels/napcat.ts";
 import { config } from "../../core/config.ts";
 import { wechat } from "../../channels/wechat.ts";
 import { getContact } from "../../chat/contacts.ts";
@@ -326,6 +326,7 @@ const qqOneBotSettingsRoute: Route = async ({ res, path, method, req }) => {
 /** /api/qq/napcat：小茉托管的 NapCat（本机一键安装/启动/登录）。
  *  GET status：安装/运行/登录状态 + 二维码链接（界面 4s 轮询）。
  *  POST install：下载解压（较慢，请求同步等待）。POST start：拉起+配置+等登录（最长约 3 分钟）。
+ *  POST set-autostart：持久化“随小茉自动恢复”开关。
  *  POST relogin：清掉自动登录并重启 NapCat，回到扫码页切换另一个 QQ。 */
 const qqNapcatRoute: Route = async ({ res, path, method, req }) => {
   if (path !== "/api/qq/napcat") return false;
@@ -338,8 +339,12 @@ const qqNapcatRoute: Route = async ({ res, path, method, req }) => {
     const action = typeof body.action === "string" ? body.action : "";
     if (action === "install") sendJson(res, 200, await installNapcat().then((r) => ({ ok: r.ok, error: r.error })));
     else if (action === "start") sendJson(res, 200, await startNapcat().then((r) => ({ ok: r.ok, error: r.error, needsQr: r.needsQr })));
+    else if (action === "set-autostart") {
+      if (typeof body.enabled !== "boolean") sendJson(res, 400, { ok: false, error: "enabled 必须是布尔值" });
+      else sendJson(res, 200, { ok: true, autoStart: setNapcatAutoStart(body.enabled), error: "" });
+    }
     else if (action === "relogin") sendJson(res, 200, await reloginNapcat().then((r) => ({ ok: r.ok, error: r.error, needsQr: r.needsQr })));
-    else sendJson(res, 400, { ok: false, error: "action 只能是 install、start 或 relogin" });
+    else sendJson(res, 400, { ok: false, error: "action 只能是 install、start、set-autostart 或 relogin" });
     return true;
   }
   return false;

@@ -221,6 +221,14 @@ const { webChannel } = await import("../src/channels/web.ts");
 const { createHttpServer, isLocalMachineHost, isTrustedExternalHost } = await import("../src/server.ts");
 const { addMemoryEvent, recall, memoryCount, listMemoryEvents, memoryStats, listMemoryEventsFiltered } = await import("../src/mind/memory.ts");
 const { db } = await import("../src/core/db.ts");
+
+/** 处理单的请求地址：户主校验上线后，读/停/重试别人的轮次一律 404。
+ *  冒烟里这些调用都是以户主身份做的，contactId 从库里那一行取，别手写——
+ *  非默认联系人的轮次漏了它就会变成 404，症状是「状态永远读不到」而不是报错。 */
+const turnUrl = (id: string, suffix = ""): string =>
+  `${BASE}/api/turn/${id}${suffix}?contactId=${encodeURIComponent(
+    (db.prepare("SELECT contact_id FROM turns WHERE id = ?").get(id) as { contact_id: string | null } | undefined)?.contact_id ?? "default",
+  )}`;
 const { walkMediaTree: smokeWalkMediaTree } = await import("../src/media/media-layout.ts");
 /** 媒体按类型分目录，测试统一按递归媒体树判断“文件是否真的在盘上”。 */
 const mediaFileOnDisk = (url: string): boolean => {
@@ -349,7 +357,7 @@ try {
   console.log("\n[4] 轮询处理单，直到完成");
   let turn: { status: string; reply?: string | null; error?: string | null } = { status: "queued" };
   for (let i = 0; i < 30; i += 1) {
-    turn = await (await fetch(`${BASE}/api/turn/${say.turnId}`)).json();
+    turn = await (await fetch(`${turnUrl(say.turnId)}`)).json();
     if (turn.status === "done" || turn.status === "failed") break;
     await new Promise((resolve) => setTimeout(resolve, 300));
   }
@@ -531,7 +539,7 @@ try {
   // 先等这一轮真正跑完再把状态改成 failed：
   // 轮还在处理中就 UPDATE，agent 收尾会把 done 写回去，retry 就不是「失败轮」了（时序竞态）。
   for (let i = 0; i < 30; i += 1) {
-    const st = (await (await fetch(`${BASE}/api/turn/${failSay.turnId}`)).json()).status;
+    const st = (await (await fetch(`${turnUrl(failSay.turnId)}`)).json()).status;
     if (st === "done" || st === "failed") break;
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
@@ -540,12 +548,12 @@ try {
   const beforeUserCount = (
     db.prepare("SELECT COUNT(*) AS c FROM messages WHERE turn_id = ? AND role = 'user'").get(failSay.turnId) as { c: number }
   ).c;
-  const retryResponse = await fetch(`${BASE}/api/turn/${failSay.turnId}/retry`, { method: "POST" });
+  const retryResponse = await fetch(`${turnUrl(failSay.turnId, "/retry")}`, { method: "POST" });
   check("重试接口返回 202", retryResponse.status === 202, `status=${retryResponse.status}`);
 
   let retried: { status: string; reply?: string | null } = { status: "queued" };
   for (let i = 0; i < 30; i += 1) {
-    retried = await (await fetch(`${BASE}/api/turn/${failSay.turnId}`)).json();
+    retried = await (await fetch(`${turnUrl(failSay.turnId)}`)).json();
     if (retried.status === "done" || retried.status === "failed") break;
     await new Promise((resolve) => setTimeout(resolve, 300));
   }
@@ -912,7 +920,9 @@ try {
     recentTurns.turns[0].created_at >= recentTurns.turns[recentTurns.turns.length - 1].created_at);
 
   const retryMissing = await fetch(`${BASE}/api/turn/not-exist/retry`, { method: "POST" });
-  check("不存在的处理单重试返回 400", retryMissing.status === 400, `status=${retryMissing.status}`);
+  // 不存在的处理单与「别人的处理单」回同一句话、同一个 404：既能被前端当成「这条没了」处理，
+  // 也不泄露别人的 turnId 是否存在。
+  check("不存在的处理单重试返回 404", retryMissing.status === 404, `status=${retryMissing.status}`);
 
   const notFound = await fetch(`${BASE}/api/nope`);
   check("未知路径返回 404 + ok:false", notFound.status === 404 && (await notFound.json()).ok === false);
@@ -1240,7 +1250,7 @@ try {
     });
     const data = await res.json();
     for (let i = 0; i < 40; i += 1) {
-      const t = await (await fetch(`${BASE}/api/turn/${data.turnId}`)).json();
+      const t = await (await fetch(`${turnUrl(data.turnId)}`)).json();
       if (t.status === "done" || t.status === "failed") break;
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
@@ -1272,7 +1282,7 @@ try {
   const foldBid = (foldB.contact?. id ?? foldB.id) as string;
   const foldSay = await (await fetch(`${BASE}/api/say`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "折叠隔离说一句", contactId: foldBid }) })).json();
   for (let i = 0; i < 40; i += 1) {
-    const t = await (await fetch(`${BASE}/api/turn/${foldSay.turnId}`)).json();
+    const t = await (await fetch(`${turnUrl(foldSay.turnId)}`)).json();
     if (t.status === "done" || t.status === "failed") break;
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
@@ -1286,7 +1296,7 @@ try {
   check("编辑被接受", editRes.status === 200 && edit.ok === true, `status=${editRes.status}`);
   check("拿到了重新生成的处理单", typeof edit.turnId === "string" && edit.turnId.length > 0);
   for (let i = 0; i < 40; i += 1) {
-    const t = await (await fetch(`${BASE}/api/turn/${edit.turnId}`)).json();
+    const t = await (await fetch(`${turnUrl(edit.turnId)}`)).json();
     if (t.status === "done" || t.status === "failed") break;
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
@@ -1343,7 +1353,7 @@ try {
   });
   const sayImgData = await sayImgRes.json();
   for (let i = 0; i < 40; i += 1) {
-    const t = await (await fetch(`${BASE}/api/turn/${sayImgData.turnId}`)).json();
+    const t = await (await fetch(`${turnUrl(sayImgData.turnId)}`)).json();
     if (t.status === "done" || t.status === "failed") break;
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
@@ -1357,7 +1367,7 @@ try {
   check("编辑换图被接受", swapRes.status === 200, `status=${swapRes.status}`);
   const swapData = await swapRes.json();
   for (let i = 0; i < 40; i += 1) {
-    const t = await (await fetch(`${BASE}/api/turn/${swapData.turnId}`)).json();
+    const t = await (await fetch(`${turnUrl(swapData.turnId)}`)).json();
     if (t.status === "done" || t.status === "failed") break;
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
@@ -1454,7 +1464,7 @@ try {
   const orphan = await orphanRes.json();
   check("没有 turn_id 的历史消息也能编辑", orphanRes.status === 200 && orphan.ok === true, `status=${orphanRes.status}`);
   for (let i = 0; i < 40; i += 1) {
-    const t = await (await fetch(`${BASE}/api/turn/${orphan.turnId}`)).json();
+    const t = await (await fetch(`${turnUrl(orphan.turnId)}`)).json();
     if (t.status === "done" || t.status === "failed") break;
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
@@ -1559,7 +1569,7 @@ try {
     const sayAndGetId = async (cid: string, text: string): Promise<number> => {
       const said = await (await post("/api/say", { text, contactId: cid })).json();
       for (let i = 0; i < 40; i += 1) {
-        const t = await (await fetch(`${BASE}/api/turn/${said.turnId}`)).json();
+        const t = await (await fetch(`${turnUrl(said.turnId)}`)).json();
         if (t.status === "done" || t.status === "failed") break;
         await new Promise((r) => setTimeout(r, 250));
       }
@@ -2166,8 +2176,12 @@ try {
   check("图片上传返回 /media URL", upRes.status === 200 && /^\/media\/[a-f0-9]{16}\.png$/.test(String(up.url)), String(up.url));
   const back = await fetch(`${BASE}${up.url}`);
   check("媒体文件可回读（image/png + 永久缓存头）", back.status === 200 && back.headers.get("content-type") === "image/png" && /immutable/.test(String(back.headers.get("cache-control"))));
-  const badType = await fetch(`${BASE}/api/media`, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: png });
-  check("非图片类型上传被挡（400）", badType.status === 400);
+  // 落盘类型以**字节魔数**为准，不认请求头（与 saveAudio / saveWallpaper 同一纪律）。
+  // 反向两种情形都要钉：真图配错头照收（否则只是换了个地方误杀），假字节配 image/png 必拒。
+  const badBytes = await fetch(`${BASE}/api/media`, { method: "POST", headers: { "content-type": "image/png" }, body: Buffer.from("not-an-image") });
+  check("声明图片但字节不是图片被挡（400）", badBytes.status === 400, String(badBytes.status));
+  const octetPng = await fetch(`${BASE}/api/media`, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: png });
+  check("真图配错 Content-Type 也照收（类型以字节为准）", octetPng.status === 200, String(octetPng.status));
   const evil = await fetch(`${BASE}/media/..%2f..%2fsettings.ts`);
   check("媒体路径穿越被挡", evil.status === 404);
 
@@ -2622,7 +2636,7 @@ try {
   // 两侧口径要一致：afterOlder 按 superseded_at 过滤过，这里也必须过滤，
   // 否则比的是"历史作废行"而不是这一轮重答的影响面。
   const afterCount = beforeOlder.filter((m) => m.superseded_at === null && m.turn_id !== olderTurn).length;
-  const regenOlder = await fetch(`${BASE}/api/turn/${olderTurn}/regenerate`, { method: "POST" });
+  const regenOlder = await fetch(`${turnUrl(olderTurn, "/regenerate")}`, { method: "POST" });
   check("重答较早的一轮不再被拒", (await regenOlder.json()).ok === true);
   // 分条落库要延迟，等它写完
   await new Promise((r) => setTimeout(r, 4000));
@@ -2791,7 +2805,7 @@ try {
   const delImg = ((await (await fetch(`${BASE}/api/media`, { method: "POST", headers: { "content-type": "image/png" }, body: png })).json()).url) as string;
   const delSay = await (await fetch(`${BASE}/api/say`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "删除测试说一句", contactId: delCid, attachments: [delImg] }) })).json();
   for (let i = 0; i < 40; i += 1) {
-    const t = await (await fetch(`${BASE}/api/turn/${delSay.turnId}`)).json();
+    const t = await (await fetch(`${turnUrl(delSay.turnId)}`)).json();
     if (t.status === "done" || t.status === "failed") break;
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
@@ -2827,7 +2841,7 @@ try {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text, contactId }),
     })).json();
     for (let i = 0; i < 40; i += 1) {
-      const t = await (await fetch(`${BASE}/api/turn/${r.turnId}`)).json();
+      const t = await (await fetch(`${turnUrl(r.turnId)}`)).json();
       if (t.status === "done" || t.status === "failed") break;
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
@@ -2928,7 +2942,7 @@ try {
     const sendsBefore = ilink.sends.length;
     const wxSay = await (await fetch(`${BASE}/api/say`, wxPost({ text: "网页这边说句话", contactId: wxContact.id }))).json();
     for (let i = 0; i < 40; i += 1) {
-      const t = await (await fetch(`${BASE}/api/turn/${wxSay.turnId}`)).json();
+      const t = await (await fetch(`${turnUrl(wxSay.turnId)}`)).json();
       if (t.status === "done" || t.status === "failed") break;
       await sleep(150);
     }
@@ -3006,7 +3020,7 @@ try {
     const sendsEnd = ilink.sends.length;
     const lateSay = await (await fetch(`${BASE}/api/say`, wxPost({ text: "解绑后再说一句", contactId: wxContact.id }))).json();
     for (let i = 0; i < 40; i += 1) {
-      const t = await (await fetch(`${BASE}/api/turn/${lateSay.turnId}`)).json();
+      const t = await (await fetch(`${turnUrl(lateSay.turnId)}`)).json();
       if (t.status === "done" || t.status === "failed") break;
       await sleep(150);
     }
@@ -3047,7 +3061,7 @@ try {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "随便聊聊", contactId: uContact.id }),
     })).json();
     for (let i = 0; i < 40; i += 1) {
-      const t = await (await fetch(`${BASE}/api/turn/${uSay.turnId}`)).json();
+      const t = await (await fetch(`${turnUrl(uSay.turnId)}`)).json();
       if (t.status === "done" || t.status === "failed") break;
       await new Promise((resolve) => setTimeout(resolve, 150));
     }
@@ -3650,18 +3664,18 @@ try {
       // 必须等第一轮做完再发第二轮：同联系人连发会 barge-in 把前一轮当场取消（send 那侧的既有语义），
       // 那样就没有"较早的一轮"可重答了。
       for (let i = 0; i < 60; i += 1) {
-        if ((await (await fetch(`${BASE}/api/turn/${sayOld.turnId}`)).json()).status === "done") break;
+        if ((await (await fetch(`${turnUrl(sayOld.turnId)}`)).json()).status === "done") break;
         await nap();
       }
       const sayNew = await (await jsonPost("/api/say", { text: "这句留着别动", contactId: cid })).json();
       for (let i = 0; i < 60; i += 1) {
-        if ((await (await fetch(`${BASE}/api/turn/${sayNew.turnId}`)).json()).status === "done") break;
+        if ((await (await fetch(`${turnUrl(sayNew.turnId)}`)).json()).status === "done") break;
         await nap();
       }
       const oldBubble = dbImg.prepare("SELECT id FROM messages WHERE turn_id=? AND role='assistant' ORDER BY id ASC LIMIT 1")
         .get(sayOld.turnId) as { id: number };
       dbImg.prepare("UPDATE messages SET attachments=? WHERE id=?").run(JSON.stringify([first]), oldBubble.id);
-      const regen = await fetch(`${BASE}/api/turn/${sayOld.turnId}/regenerate`, { method: "POST" });
+      const regen = await fetch(`${turnUrl(sayOld.turnId, "/regenerate")}`, { method: "POST" });
       check("重答较早那一轮被接受", regen.status === 200, String(regen.status));
       const afterRow = dbImg.prepare("SELECT id, attachments FROM messages WHERE turn_id=? AND role='assistant' ORDER BY id ASC LIMIT 1")
         .get(sayOld.turnId) as { id: number; attachments: string | null } | undefined;
@@ -3913,7 +3927,7 @@ try {
       const started = await (await jsonPost("/api/say", { text })).json();
       const samples: Array<{ status: string; reply: string | null; reasoning: string | null }> = [];
       for (let i = 0; i < 150; i += 1) {
-        const t = await (await fetch(`${BASE}/api/turn/${started.turnId}`)).json();
+        const t = await (await fetch(`${turnUrl(started.turnId)}`)).json();
         samples.push({
           status: String(t.status),
           reply: t.reply === undefined ? null : (t.reply ?? null),
@@ -3983,10 +3997,10 @@ try {
       const startedD = await (await jsonPost("/api/say", { text: "很慢的一句话" })).json();
       // 900ms：正文有 300ms 观察窗，越过它才有第一条草稿；桩的流长约 3.5 秒，取消仍落在流中间。
       await nap(900);
-      const midDraft = await (await fetch(`${BASE}/api/turn/${startedD.turnId}`)).json();
+      const midDraft = await (await fetch(`${turnUrl(startedD.turnId)}`)).json();
       await (await jsonPost(`/api/turn/${startedD.turnId}/cancel`, {})).json();
       await nap(400);
-      const afterCancel = await (await fetch(`${BASE}/api/turn/${startedD.turnId}`)).json();
+      const afterCancel = await (await fetch(`${turnUrl(startedD.turnId)}`)).json();
       check("取消前确实已经拿到半截草稿", typeof midDraft.reply === "string" && midDraft.reply !== "" && midDraft.status === "running",
         `${midDraft.status}/${midDraft.reply}`);
       check("取消后这一轮标 cancelled", afterCancel.status === "cancelled", String(afterCancel.status));
@@ -4009,7 +4023,7 @@ try {
       const timeoutStartedAt = Date.now();
       const timeoutRun = await sayAndSample("这条会静默超时");
       const timeoutElapsedMs = Date.now() - timeoutStartedAt;
-      const timeoutTurn = await (await fetch(`${BASE}/api/turn/${timeoutRun.turnId}`)).json();
+      const timeoutTurn = await (await fetch(`${turnUrl(timeoutRun.turnId)}`)).json();
       check("流式静默超时直接判 failed（不是 cancelled/running）",
         timeoutTurn.status === "failed", `${timeoutTurn.status}/${timeoutTurn.error}`);
       check("超时错误可读且说明是请求超时", String(timeoutTurn.error ?? "").includes("请求超时"), String(timeoutTurn.error));

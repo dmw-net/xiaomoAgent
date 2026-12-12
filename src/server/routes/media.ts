@@ -8,6 +8,7 @@ import {
   saveAudio,
   saveImage,
   saveWallpaper,
+  sniffImageMime,
 } from "../../media/media.ts";
 import { friendlyModelError, synthesizeSpeech, transcribeAudio } from "../../settings/model.ts";
 import {
@@ -19,12 +20,17 @@ import {
 import type { Route } from "../types.ts";
 
 /** 图片上传：请求体就是二进制（content-type 标 mime），返回 /media URL 供 /api/say 引用。
- *  单独走二进制而不是 JSON dataURL：32KB 的 JSON 上限对图片毫无意义。 */
+ *  单独走二进制而不是 JSON dataURL：32KB 的 JSON 上限对图片毫无意义。
+ *
+ *  落盘类型按**字节魔数**定，不认请求头——声明 `image/png` 的正文可以是任意垃圾，
+ *  以前照单收下会留下一个永远打不开的 .png（表情素材、头像、后续视觉理解全被它拖坏）。
+ *  与 /api/emotes/upload、saveAudio、saveWallpaper 同一纪律。 */
 const mediaImageRoute: Route = async ({ req, res, path, method }) => {
   if (!(method === "POST" && path === "/api/media")) return false;
-  const mime = ((req.headers["content-type"] ?? "").split(";")[0] ?? "").trim().toLowerCase();
   const buffer = await readBinary(req, MAX_IMAGE_BYTES + 1024);
   try {
+    const mime = sniffImageMime(buffer);
+    if (mime === "") throw new Error("这不是一张能识别的图片（仅 png / jpg / webp / gif）");
     const saved = saveImage(buffer, mime);
     sendJson(res, 200, { ok: true, ...saved });
   } catch (error) {

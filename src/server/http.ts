@@ -28,6 +28,16 @@ export const MAX_AUDIO_BODY_BYTES = 8 * 1024 * 1024;
  */
 export const MAX_CARD_BODY_BYTES = 512 * 1024;
 
+/**
+ * 聊天正文写接口（/api/say、消息编辑、改文本）的请求体上限。
+ *
+ * 这**不是**聊天长度限制——正文能发多长交给模型侧判断（上下文放不下时那一轮会带着
+ * 服务商的报错失败，用户看得见）。这里只是「不许无界读 body」的兜底：通用的 32KB
+ * 对一篇长文太窄，撞上时用户收到的是「请求体过大」，而那句话说的不是正文超长。
+ * 1MB 足够贴一整份文档，也挡得住畸形请求。
+ */
+export const MAX_CHAT_BODY_BYTES = 1024 * 1024;
+
 // ── 内容编码（gzip / brotli）─────────────────────────
 // 穿透访问下首屏最大的一块成本是 320KB 的产物原文（gzip 后 92KB）；轮询接口同理
 // （/api/contacts 每 10 秒 15KB 原文）。node:zlib 是内置的，不引依赖。
@@ -316,11 +326,18 @@ export async function readJson<T>(request: IncomingMessage, maxBytes = MAX_BODY_
   const raw = Buffer.concat(chunks).toString("utf8");
   if (raw.trim() === "") return {} as T;
   // 非法 JSON 是用户/前端输入问题 → 400（SettingsBodyError），不该冒 500。
+  let parsed: unknown;
   try {
-    return JSON.parse(raw) as T;
+    parsed = JSON.parse(raw) as unknown;
   } catch {
     throw new SettingsBodyError("请求体不是合法的 JSON");
   }
+  // 合法 JSON 但形状不对（`null`、`"abc"`、`123`）同样是客户端错误：
+  // 原样返回会让调用方的 `body.text` 抛 TypeError，最后变成一个暴露实现细节的 500。
+  if (parsed === null || typeof parsed !== "object") {
+    throw new SettingsBodyError("请求体必须是一个 JSON 对象");
+  }
+  return parsed as T;
 }
 
 export async function readBinary(request: IncomingMessage, maxBytes: number): Promise<Buffer> {

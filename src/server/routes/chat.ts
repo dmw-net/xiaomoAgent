@@ -41,6 +41,7 @@ import {
   clampInt,
   LIST_LIMIT_DEFAULT,
   LIST_LIMIT_MAX,
+  MAX_CHAT_BODY_BYTES,
   readJson,
   sendJson,
 } from "../http.ts";
@@ -70,10 +71,43 @@ function ownMessageOrReject(url: URL, response: import("node:http").ServerRespon
   return true;
 }
 
+/**
+ * 处理单的户主校验：retry / regenerate / cancel / variant / 单查询共用。
+ *
+ * 为什么必须有：turnId 是 UUID，但 `GET /api/turn/:id` 与 `POST /api/turn/:id/cancel`
+ * 曾经是两条口径——前者查户主、后者完全不查，于是「看着 B 的界面能停掉 A 正在生成的回答、
+ * 还能把 A 失败的那一轮重新提交」，A 那边只会看到回答莫名其妙变成「已停止」。
+ *
+ * 缺失 contactId 时按当前联系人（默认联系人）算，**不是放行**：前端每个请求都带
+ * `?contactId=`，没带只可能是别的客户端，不能给它绕过校验的口子。
+ * 返回 null 表示响应已发完（404 与「不存在」同一句话，不泄露别人的 turnId 是否存在）。
+ */
+function ownTurnOrReject(
+  url: URL,
+  response: import("node:http").ServerResponse,
+  id: string,
+): NonNullable<ReturnType<typeof getTurn>> | null {
+  const turn = getTurn(id);
+  // ⚠️ getTurn 查不到时返回的是 `null`（不是 undefined）：这里必须按 null 判，
+  // 否则「处理单不存在」会走到下面的归属比较、两边都回落成默认联系人而“通过”，
+  // 调用方拿到 null 却以为响应已发完，于是 request 永远等不到回包（冒烟里表现为
+  // POST /api/turn/not-exist/retry 超时，而不是 404）。
+  if (turn === null) {
+    sendJson(response, 404, { ok: false, error: "处理单不存在" });
+    return null;
+  }
+  const owner = turn.contact_id ?? DEFAULT_CONTACT_ID;
+  if (owner !== currentContactId(url)) {
+    sendJson(response, 404, { ok: false, error: "处理单不存在" });
+    return null;
+  }
+  return turn;
+}
+
 /** /api/say：收到消息立刻 202，不等模型。 */
 const sayRoute: Route = async ({ req, res, url, path, method }) => {
   if (!(method === "POST" && path === "/api/say")) return false;
-  const body = await readJson<{ text?: unknown; contactId?: unknown; conversationId?: unknown; attachments?: unknown; attachmentMeta?: unknown; clientId?: unknown }>(req);
+  const body = await readJson<{ text?: unknown; contactId?: unknown; conversationId?: unknown; attachments?: unknown; attachmentMeta?: unknown; clientId?: unknown }>(req, MAX_CHAT_BODY_BYTES);
   const text = typeof body.text === "string" ? body.text.trim() : "";
   // 图片先传 /api/media 落盘，这里只带 URL 引用；逐个校验文件真实存在
   const rawAttachments = Array.isArray(body.attachments) ? body.attachments : [];
@@ -115,7 +149,10 @@ const sayRoute: Route = async ({ req, res, url, path, method }) => {
   }
   // 关键：这里立刻返回，不等模型。处理可能要十几秒，平台回调不能等这么久。
   const clientId = typeof body.clientId === "string" ? body.clientId.trim().slice(0, 80) : "";
-  const { turnId } = channel.receive(modelText.slice(0, 4000), contactId, attachments, undefined, clientId || undefined, { conversationId, attachmentMeta });
+  // 正文原样交给通道：长度交给模型侧判断（上下文放不下的报错会如实落在这一轮上），
+  // 入口不再替用户砍字——曾经这里 slice(0, 4000)，5000 字的粘贴只剩前 4000 字，
+  // 末尾的追问、代码块后半截凭空消失，用户完全无从判断实际发出去的是什么。
+  const { turnId } = channel.receive(modelText, contactId, attachments, undefined, clientId || undefined, { conversationId, attachmentMeta });
   sendJson(res, 202, { ok: true, turnId, ...(clientId ? { clientId } : {}) });
   return true;
 };
@@ -132,18 +169,10 @@ const sayRoute: Route = async ({ req, res, url, path, method }) => {
 const turnGetRoute: Route = ({ res, url, path, method }) => {
   if (!(method === "GET" && path.startsWith("/api/turn/"))) return false;
   const id = decodeURIComponent(path.slice("/api/turn/".length));
-  const turn = getTurn(id);
-  if (!turn) {
-    sendJson(res, 404, { ok: false, error: "处理单不存在" });
-    return true;
-  }
-  // 归属校验：聊天页每个请求都带 ?contactId=，turnId 虽是 UUID，但不校验的话
-  // 串号标签页仍能读到别的联系人的回复正文与报错。
-  const asked = url.searchParams.get("contactId");
-  if (asked && turn.contact_id && turn.contact_id !== asked) {
-    sendJson(res, 404, { ok: false, error: "处理单不存在" });
-    return true;
-  }
+  // 归属校验与写路由同一套：turnId 虽是 UUID，但不校验的话串号标签页
+  // 仍能读到别的联系人的回复正文与报错。
+  const turn = ownTurnOrReject(url, res, id);
+  if (turn === null) return true;
   const running = turn.status === "running";
   const lean = url.searchParams.get("lean") === "1" && running;
   const seqs = running ? draftSeqOf(id) : null;
@@ -160,9 +189,11 @@ const turnGetRoute: Route = ({ res, url, path, method }) => {
   return true;
 };
 
-const turnRetryRoute: Route = async ({ res, path, method }) => {
+const turnRetryRoute: Route = async ({ res, url, path, method }) => {
   if (!(method === "POST" && path.startsWith("/api/turn/") && path.endsWith("/retry"))) return false;
   const id = decodeURIComponent(path.slice("/api/turn/".length, -"/retry".length));
+  // 户主校验放在最前：不校验的话 B 的界面能把 A 失败的那一轮重新提交（A 那边凭空多出一次生成）。
+  if (ownTurnOrReject(url, res, id) === null) return true;
   try {
     await retryTurn(id);
     sendJson(res, 202, { ok: true, turnId: id, note: "已重新提交，用户消息不会重复" });
@@ -172,10 +203,11 @@ const turnRetryRoute: Route = async ({ res, path, method }) => {
   return true;
 };
 
-const turnRegenerateRoute: Route = async ({ res, path, method }) => {
+const turnRegenerateRoute: Route = async ({ res, url, path, method }) => {
   // 重新生成：对任意已完成轮次开放；最新轮替换 canonical，较早轮原位更新。
   if (!(method === "POST" && path.startsWith("/api/turn/") && path.endsWith("/regenerate"))) return false;
   const id = decodeURIComponent(path.slice("/api/turn/".length, -"/regenerate".length));
+  if (ownTurnOrReject(url, res, id) === null) return true;
   try {
     await retryTurn(id, { regenerate: true });
     sendJson(res, 200, { ok: true });
@@ -185,15 +217,15 @@ const turnRegenerateRoute: Route = async ({ res, path, method }) => {
   return true;
 };
 
-const turnCancelRoute: Route = ({ res, path, method }) => {
+const turnCancelRoute: Route = ({ res, url, path, method }) => {
   if (!(method === "POST" && path.startsWith("/api/turn/") && path.endsWith("/cancel"))) return false;
   const id = decodeURIComponent(path.slice("/api/turn/".length, -"/cancel".length));
+  // 户主校验必须在 cancelTurn 之前：否则 B 的界面一个 POST 就能把 A 正在生成的回答停掉。
+  const turn = ownTurnOrReject(url, res, id);
+  if (turn === null) return true;
   // 只停还在飞的轮次。已经回完的停不了——别让用户以为点一下能收回那句回答。
   if (!cancelTurn(id)) {
-    sendJson(res, 400, {
-      ok: false,
-      error: getTurn(id) ? "这一轮已经结束了，没有可停止的处理" : "找不到这一轮，可能已经被删掉了",
-    });
+    sendJson(res, 400, { ok: false, error: "这一轮已经结束了，没有可停止的处理" });
     return true;
   }
   sendJson(res, 200, { ok: true });
@@ -211,16 +243,8 @@ const turnVariantRoute: Route = async ({ req, res, url, path, method }) => {
     sendJson(res, 400, { ok: false, error: "版本序号不合法" });
     return true;
   }
-  const turn = getTurn(id);
-  if (!turn) {
-    sendJson(res, 404, { ok: false, error: "处理单不存在" });
-    return true;
-  }
-  const asked = url.searchParams.get("contactId");
-  if (asked && turn.contact_id && turn.contact_id !== asked) {
-    sendJson(res, 404, { ok: false, error: "处理单不存在" });
-    return true;
-  }
+  const turn = ownTurnOrReject(url, res, id);
+  if (turn === null) return true;
   try {
     const result = setTurnVariant(id, index);
     // 把切换后的行随响应带回：前端不必再打一发 /api/messages?turn=，
@@ -356,7 +380,7 @@ const messageEditRoute: Route = async ({ req, res, url, path, method }) => {
     sendJson(res, 400, { ok: false, error: "消息 id 不合法" });
     return true;
   }
-  const body = await readJson<{ text?: unknown; attachments?: unknown }>(req);
+  const body = await readJson<{ text?: unknown; attachments?: unknown }>(req, MAX_CHAT_BODY_BYTES);
   const text = typeof body.text === "string" ? body.text.trim() : "";
   // 附件与 /api/say 同一套校验：只认 /media/ 前缀且文件真实存在。
   // 不传 = 不动附件（老客户端只改文字）；传数组（含空数组）= 覆盖。
@@ -374,7 +398,7 @@ const messageEditRoute: Route = async ({ req, res, url, path, method }) => {
   }
   if (!ownMessageOrReject(url, res, id)) return true;
   try {
-    const result = editAndRegenerate({ messageId: id, text: text.slice(0, 4000), attachments });
+    const result = editAndRegenerate({ messageId: id, text, attachments });
     sendJson(res, 200, {
       ok: true,
       turnId: result.turnId,
@@ -395,7 +419,7 @@ const messageTextRoute: Route = async ({ req, res, url, path, method }) => {
     sendJson(res, 400, { ok: false, error: "消息 id 不合法" });
     return true;
   }
-  const body = await readJson<{ text?: unknown }>(req);
+  const body = await readJson<{ text?: unknown }>(req, MAX_CHAT_BODY_BYTES);
   const text = typeof body.text === "string" ? body.text.trim() : "";
   if (text === "") {
     sendJson(res, 400, { ok: false, error: "内容不能为空" });
@@ -404,7 +428,7 @@ const messageTextRoute: Route = async ({ req, res, url, path, method }) => {
   if (!ownMessageOrReject(url, res, id)) return true;
   // 两个角色共用这一条「只改文本」通道：各自的 UPDATE 都按 role + superseded_at 收窄，互斥。
   try {
-    const changed = updateAssistantText(id, text.slice(0, 4000)) || updateUserMessageText(id, text.slice(0, 4000));
+    const changed = updateAssistantText(id, text) || updateUserMessageText(id, text);
     if (!changed) {
       sendJson(res, 400, { ok: false, error: "这条消息改不了（可能已被删除或撤回）" });
       return true;

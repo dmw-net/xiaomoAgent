@@ -526,6 +526,8 @@ export type PetSettings = {
   size: number;
   alwaysOnTop: boolean;
   randomActions: boolean;
+  /** 自动走位：闲下来自己走向随机位置。关掉后工作/玩耍/说话等随机动作与拖拽照常。 */
+  autoWalk: boolean;
   chatter: boolean;
   /** 消息联动：小茉回复时进工作状态、联系人来消息时提示并可口跳转。 */
   linkContacts: boolean;
@@ -552,6 +554,7 @@ export const DEFAULT_PET_SETTINGS: PetSettings = {
   size: 180,
   alwaysOnTop: true,
   randomActions: true,
+  autoWalk: true,
   chatter: true,
   linkContacts: true,
   sound: true,
@@ -573,6 +576,7 @@ export function sanitizePetSettings(input: unknown): PetSettings {
     size: Number.isFinite(size) ? Math.min(480, Math.max(160, Math.round(size))) : base.size,
     alwaysOnTop: typeof raw.alwaysOnTop === "boolean" ? raw.alwaysOnTop : base.alwaysOnTop,
     randomActions: typeof raw.randomActions === "boolean" ? raw.randomActions : base.randomActions,
+    autoWalk: typeof raw.autoWalk === "boolean" ? raw.autoWalk : base.autoWalk,
     chatter: typeof raw.chatter === "boolean" ? raw.chatter : base.chatter,
     linkContacts: typeof raw.linkContacts === "boolean" ? raw.linkContacts : base.linkContacts,
     sound: typeof raw.sound === "boolean" ? raw.sound : base.sound,

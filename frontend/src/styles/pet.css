@@ -234,9 +234,10 @@ body[data-pet="1"] {
 
 .pet-menu {
   position: absolute;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
+  /* 落点由 PetView 按宠物锚点量测后内联写出（贴右侧 / 右侧不足翻左侧 / 钳进容器），
+     left/top 即左上角，不再写死窗口中心——贴右边缘时菜单曾「跳到中间」。 */
+  left: 0;
+  top: 0;
   min-width: 140px;
   max-height: calc(100% - var(--space-4));
   overflow-y: auto;
@@ -281,14 +282,34 @@ body[data-pet="1"] {
   color: var(--text-muted);
 }
 
-/* 飞出子菜单（内嵌形态）：独立面板贴主菜单右侧（定位由 PetView 量测给出）。
-   不能继承 .pet-menu 的居中 translate——left/top 就是最终坐标。 */
+/* 飞出子菜单（内嵌 / 独立窗通用，dsh-pet 式两级平铺）：独立面板贴父面板右侧
+   （定位由 PetView 量测给出，右侧不足翻左侧）。两种形态都 portal 到 body，
+   left/top 就是视口坐标，不能继承 .pet-menu 的居中 translate。 */
 .pet-menu.pet-menu-flyout {
   position: fixed;
   transform: none;
+  /* portal 到 body 不与背板共享层叠上下文：档位必须高于内嵌背板的 --z-chat-pop(90)，
+     否则透明背板盖在上面，点分类项会穿透到背板的 onClick=closeMenu，整个菜单消失。 */
+  z-index: var(--z-switcher);
   width: 184px;
   max-height: calc(100vh - 16px);
   overflow-y: auto;
+}
+/* 分支项右端的箭头固定宽度，文字与箭头之间留稳定间距（对齐原版观感）。 */
+.pet-menu-flyout .pet-menu-arrow {
+  float: right;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+/* 菜单退场：淡出并上浮收回（petMenuIn 的镜像），播完才卸载（useExitVisible）。
+   退场帧期间整层关 pointer-events，避免淡出途中误点到正在消失的菜单项。 */
+.pet-menu-backdrop[data-closing],
+.pet-menu[data-closing] {
+  pointer-events: none;
+}
+.pet-menu[data-closing] {
+  animation: petMenuOut var(--dur-fast) var(--ease-out) forwards;
 }
 
 .pet-menu button:focus-visible {
@@ -366,8 +387,16 @@ body[data-pet="1"] {
 
 .pet-menu.is-inline {
   position: fixed;
-  /* left/top 由 PetView 按角色中心内联给出；这里的 transform 只做居中。 */
-  transform: translate(-50%, -50%);
+  /* left/top 由 PetView 量测后内联给出，即左上角（与独立窗形态同一口径）。 */
+}
+
+/* 独立窗主菜单背板也 portal 到 body（脱离 .pet-root 的 menuOffset 反向平移），
+   fixed 铺满窗口视口；z-index 只需盖过同窗内的宠物层。 */
+.pet-menu-backdrop.is-window {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-menu);
+  background: transparent;
 }
 
 @keyframes petIn {
@@ -512,8 +541,13 @@ body[data-pet="1"] {
 }
 
 @keyframes petMenuIn {
-  from { opacity: 0; transform: translate(-50%, -48%); }
-  to { opacity: 1; transform: translate(-50%, -50%); }
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes petMenuOut {
+  from { opacity: 1; transform: translateY(0); }
+  to { opacity: 0; transform: translateY(4px); }
 }
 
 /* 菜单行高 38px：桌宠窗口是纯鼠标场景（桌面外壳专属、pointer: fine），矮窗口放不下 44px 触控行。 */

@@ -19,6 +19,7 @@ const petSection = readFileSync("frontend/src/features/settings/PetSection.tsx",
 const petCss = readFileSync("frontend/src/styles/pet.css", "utf8");
 const petShell = readFileSync("src-tauri/src/lib.rs", "utf8");
 const mainEntry = readFileSync("frontend/src/main.tsx", "utf8");
+const petSettingsSrc = readFileSync("src/settings/settings.ts", "utf8");
 
 // ── 启动召唤：存档位置必须按当前屏幕钳制，口径与 PetView 一致 ──
 // 换屏/旧分辨率存下的 x/y 直接下发会让窗口开在屏外：页面还没加载，
@@ -153,16 +154,15 @@ assert(petView.includes('"--pet-height-ratio": String(PET_HEIGHT_RATIO)'), "独�
 assert(petView.includes('inline ? " is-inline" : " is-window"'), "独立桌面窗应使用独立适配样式");
 assert(
   !petView.includes("top: Math.max(160, Math.round(settings.size * PET_HEIGHT_RATIO / 2))"),
-  "独立窗菜单应相对扩展后的窗口居中，不得用原桌宠体型算菜单位置",
+  "独立窗菜单应按宠物锚点算落点，不得用写死的窗口中心位置",
 );
 // 仓库文件是 CRLF，断言按行做空白归一化，避免换行符差异造成假红/假绿。
 const cssLines = petCss.split(/\r?\n/).map((line) => line.trim());
-const menuCentered = (() => {
+const menuNotCentered = (() => {
   const at = cssLines.indexOf(".pet-menu {");
-  return at >= 0 && cssLines[at + 1] === "position: absolute;"
-    && cssLines[at + 2] === "left: 50%;" && cssLines[at + 3] === "top: 50%;";
+  return at >= 0 && cssLines.slice(at, at + 8).every((line) => line !== "left: 50%;" && line !== "top: 50%;");
 })();
-assert(menuCentered, "独立窗菜单应相对窗口视口居中");
+assert(menuNotCentered, "独立窗菜单不得写死窗口中心（贴右边缘时会「跳到中间」），落点须由 PetView 量测内联给出");
 
 // ── 内嵌菜单：portal 到 body 的层叠档位按全局最高宿主取 ──
 // 宿主 .pet-root.is-inline 是 --z-pet(8)，若背板沿用该档，主界面 pop(41)/
@@ -286,13 +286,172 @@ for (const command of commands) {
     ctxBlock.includes("!gameActiveRef.current"),
     "右键菜单扩窗前必须跳过吃白饭游戏态——游戏场尺寸更大，改尺寸=当场裁掉计分牌与游戏场",
   );
-  const closeStart = petView.indexOf("const closeMenu = ");
-  const closeEnd = petView.indexOf("return (", closeStart);
-  assert(closeStart >= 0 && closeEnd > closeStart, "closeMenu 应存在");
-  const closeBlock = petView.slice(closeStart, closeEnd);
+  const restoreStart = petView.indexOf("// 菜单退场播完再复原窗口");
+  const restoreEnd = petView.indexOf("// Esc 只由最上层菜单消费", restoreStart);
+  assert(restoreStart >= 0 && restoreEnd > restoreStart, "菜单退场复原 effect 应存在");
+  const restoreBlock = petView.slice(restoreStart, restoreEnd);
   assert(
-    closeBlock.includes("!gameActiveRef.current"),
+    restoreBlock.includes("gameActiveRef.current"),
     "关菜单复原尺寸必须跳过吃白饭游戏态——复原交给 haltGame 的收场路径",
+  );
+}
+
+// ── 右键菜单适配：飞出面板、扩窗几何、退场与键盘 ──
+// 独立窗的「动作」子菜单曾因 !inline 早退成为死代码（点了没反应）；扩窗写死
+// 270/240 既装不下飞出面板，贴边时窗口伸出屏幕还会被 OS 裁掉。钉住修正后的结构。
+{
+  const flyoutStart = petView.indexOf("两级飞出面板定位");
+  const flyoutEnd = petView.indexOf("非循环动画播完的接续", flyoutStart);
+  assert(flyoutStart >= 0 && flyoutEnd > flyoutStart, "飞出面板定位 effect 应存在");
+  const flyoutBlock = petView.slice(flyoutStart, flyoutEnd);
+  assert(
+    !flyoutBlock.includes("!animOpen || !inline"),
+    "飞出面板定位不得对独立窗早退：独立窗「动作」点了没反应就是这句话造成的",
+  );
+  assert(
+    flyoutBlock.includes("FLYOUT_W") && flyoutBlock.includes("FLYOUT_H"),
+    "飞出面板落点必须钳进窗口视口",
+  );
+
+  const ctxStart = petView.indexOf("const onContextMenu = ");
+  const ctxEnd = petView.indexOf("const onKeyDown", ctxStart);
+  const ctxBlock = petView.slice(ctxStart, ctxEnd);
+  assert(
+    ctxBlock.includes("menuWindowBox("),
+    "扩窗尺寸必须按菜单内容与屏幕可用空间计算，不得写死 grow 常量",
+  );
+  assert(!ctxBlock.includes("270 - Math.round(pet.size / 2)"), "不得再用写死的扩窗宽度");
+  assert(ctxBlock.includes("cancelFling()"), "开菜单前必须停住甩抛，否则宠物滑走与菜单错位");
+  assert(
+    ctxBlock.includes("movePetWindow(box.x, box.y"),
+    "贴边时窗口须挪进屏幕，菜单才不会被 OS 裁掉",
+  );
+  assert(
+    petView.includes("setMenuOffset({ x: posRef.current.x - box.x"),
+    "挪窗后须给宠物反向平移补偿，保持视觉位置不动",
+  );
+
+  assert(petView.includes('useExitVisible(menuOpen, "petMenuOut")'), "菜单退场须走 useExitVisible");
+  assert(petView.includes("menuExit.visible && (inline ?"), "菜单须按退场状态挂载，淡出播完才卸载");
+  assert(petView.includes("onAnimationEnd={menuExit.onAnimationEnd}"), "退场动画结束须提前收场");
+  assert(petView.includes('aria-haspopup="menu"'), "「动作」项须声明 aria-haspopup");
+  assert(petView.includes('e.key === "Escape"'), "Esc 须能关闭菜单");
+  assert(petView.includes("hitRef.current?.focus()"), "关闭菜单后焦点须归还桌宠命中层");
+  assert(
+    petView.includes("document.body,") && petView.includes("const flyout = animOpen ? ("),
+    "飞出面板须 portal 到 body，避开 .pet-root 的 transform 包含块",
+  );
+  assert(
+    petView.includes("animFlyoutPos") && petView.includes("catFlyoutRef") && petView.includes("animFlyoutRef"),
+    "动作菜单须是 dsh-pet 式两级飞出：分类面板 + 动画名面板各自独立定位",
+  );
+  assert(
+    petView.includes("const p = parent.getBoundingClientRect()") && petView.includes("left = p.left - 4 - FLYOUT_W"),
+    "二级面板须以父面板为基准翻转，右侧不足翻左侧（以触发项翻转会盖回父面板）",
+  );
+  assert(
+    petView.includes("onMouseEnter={() => setAnimCatOpen(cat.label)}"),
+    "分类项须 hover 展开二级动画面板（原版交互）",
+  );
+  assert(
+    petView.includes("const leafEnter") && petView.includes("onMouseEnter={leafEnter}"),
+    "叶子项 hover 须收起已展开的二级面板链（原版交互）",
+  );
+  assert(
+    !petView.includes("className=\"pet-menu-sub2\""),
+    "不得再用手风琴式的向下展开动画名列表（pet-menu-sub2），已改为平铺飞出",
+  );
+  assert(
+    petView.includes("window.innerHeight - 8 - h") && (petView.match(/getBoundingClientRect\(\)\.height/g) || []).length >= 2,
+    "长列表飞出面板须在渲染后量测真实高度并把 top 钳进视口——写死 FLYOUT_H 会让长列表底部出界",
+  );
+  assert(
+    petCss.includes("max-height: calc(100vh - 16px)") && petCss.includes("overflow-y: auto"),
+    "飞出面板须限高并可滚动，动画池扩充到几十项时仍可滚到底",
+  );
+  const flyoutCss = petCss.slice(petCss.indexOf(".pet-menu.pet-menu-flyout {"), petCss.indexOf("}", petCss.indexOf(".pet-menu.pet-menu-flyout {")));
+  assert(
+    flyoutCss.includes("z-index: var(--z-switcher)"),
+    "飞出面板 z-index 须高于内嵌背板的 --z-chat-pop(90)：同档会被透明背板盖住，点分类项穿透触发 closeMenu 整个消失",
+  );
+  assert(petCss.includes("petMenuOut"), "须有菜单退场动画关键帧");
+  assert(petCss.includes("[data-closing]"), "退场帧须由 data-closing 驱动");
+  assert(
+    !petView.includes("独立窗口=菜单内手风琴") && !petView.includes("飞出式子菜单会被窗沿裁掉"),
+    "注释口径须与实现一致：两种形态都用 portal 到 body 的飞出面板，不得再写独立窗走手风琴",
+  );
+  assert(
+    petView.includes("setMenuPos") && petView.includes("useLayoutEffect"),
+    "菜单须量测实际 rect 并把落点钳进容器——贴边时菜单不能被裁",
+  );
+  assert(
+    petView.includes("menuPos?.left ??") && petView.includes("menuPos?.top ??"),
+    "主菜单渲染须使用量测后的落点（左上角），量测前兜底贴宠物右侧",
+  );
+  // dsh-pet 同款贴边落点：右侧不足翻左侧，主菜单和飞出面板都不能写死容器中心。
+  assert(
+    petView.includes("if (left + rect.width > cw - pad)") && petView.includes("const flipped = petLeft - rect.width - gap"),
+    "主菜单右侧空间不足须翻到宠物左侧，不能停在窗口中心",
+  );
+  assert(
+    petView.includes("const petLeft = inline ? pos.x : menuOffset.x"),
+    "独立窗菜单锚点须取反向平移补偿后的宠物局部坐标，否则扩窗/挪窗后锚点失真",
+  );
+}
+
+// ── 菜单软关闭：整体离开 200ms 关、期间重进取消（dsh-pet mount.ts 同款）──
+{
+  assert(
+    petView.includes("menuLeaveTimerRef") && petView.includes("window.setTimeout(() =>"),
+    "须有共用 leaveTimer：主菜单 + 两级 portal 飞出面板不在同一 DOM 容器，只能靠 ref 共享定时器",
+  );
+  assert(
+    (petView.match(/}, 200\);/g) || []).length >= 1 && petView.includes("menuLeave"),
+    "整体离开须经 200ms 软定时才关，给面板间缝隙容错",
+  );
+  assert(
+    petView.includes("const menuEnter = useCallback") && petView.includes("menuEnter} onMouseLeave={menuLeave}"),
+    "每个面板都要挂 enter 取消 / leave 起定时；缺一个就会出现「从主菜单移到飞出面板被误关」",
+  );
+  assert(
+    petView.includes("if (menuLeaveTimerRef.current !== null)") && petView.includes("window.clearTimeout(menuLeaveTimerRef.current)"),
+    "closeMenu 必须撤掉软定时，避免退场后又触发一次关闭",
+  );
+  assert(
+    petView.includes("menuEverEnteredRef") && petView.includes("if (!menuEverEnteredRef.current) return;"),
+    "必须等鼠标真的进入过菜单树，离开才关：菜单弹在宠物旁边、开局鼠标在菜单外，没这道闸时右键后动一下鼠标就会被误关并复原窗口",
+  );
+  // 独立窗主菜单 portal 到 body：.pet-root 的 menuOffset 反向平移会把留在 root 里的菜单二次平移，
+  // 贴右边缘翻左算出 254 却渲染在 654（看起来没翻、又跳回中间）。两种形态必须都 portal。
+  assert(
+    petView.includes('pet-menu-backdrop is-window') && (petView.match(/createPortal\(/g) || []).length >= 3,
+    "独立窗主菜单背板必须 portal 到 body（第三处 createPortal），脱离 .pet-root 的 menuOffset 反向平移包含块",
+  );
+  assert(
+    petCss.includes(".pet-menu-backdrop.is-window") && petCss.includes("position: fixed"),
+    "portal 出去的独立窗背板须 fixed 铺满窗口视口，与飞出面板同一坐标系",
+  );
+}
+
+// ── 自动走位开关：独立控制随机走动，不影响其他随机动作与拖拽 ──
+{
+  assert(petSettingsSrc.includes("autoWalk: boolean"), "后端 PetSettings 须有 autoWalk 字段");
+  assert(petSettingsSrc.includes("autoWalk: true"), "自动走位默认开启，保持升级前行为");
+  assert(
+    petSettingsSrc.includes('typeof raw.autoWalk === "boolean" ? raw.autoWalk : base.autoWalk'),
+    "sanitize 须保留 autoWalk 布尔值并给旧存档回落默认值",
+  );
+  assert(
+    petView.includes("settings.autoWalk !== false") && petView.includes("canWalk && roll < 0.36"),
+    "随机动作池须以 autoWalk 守卫走位分支（默认开、关掉不走位）",
+  );
+  assert(
+    petView.includes("else if (roll >= 0.36 && roll < 0.66) startWork()"),
+    "关掉自动走位后，工作/玩耍/说话仍要在随机池里",
+  );
+  assert(
+    petSection.includes("autoWalk") && petSection.includes("save({ autoWalk: next })"),
+    "设置页须有独立的自动走位开关并能保存",
   );
 }
 

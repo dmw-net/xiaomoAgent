@@ -10,4 +10,4 @@
 
 本仓库（小茉）仅在本地桌面端以非商业用途复用该素材，保留本署名文件；如需二次分发请附带本文件与上游仓库地址。
 
-文件名为拼音（沿用 dsh-pet 预览命名），与动作的对应关系见 `frontend/src/features/pet/petAssets.ts`。
+文件名为拼音（沿用 dsh-pet 预览命名；第二批为原中文名转写），与动作的对应关系见 `frontend/src/features/pet/petAssets.ts`。所有新增动画与原有素材同源、同为 640×360 透明 webm，授权与署名口径不变。

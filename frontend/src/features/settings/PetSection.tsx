@@ -34,6 +34,7 @@ export default function PetSection({
   const [size, setSize] = useState(pet?.size ?? 180);
   const [alwaysOnTop, setAlwaysOnTop] = useState(pet?.alwaysOnTop ?? true);
   const [randomActions, setRandomActions] = useState(pet?.randomActions ?? true);
+  const [autoWalk, setAutoWalk] = useState(pet?.autoWalk ?? true);
   const [chatter, setChatter] = useState(pet?.chatter ?? true);
   const [linkContacts, setLinkContacts] = useState(pet?.linkContacts ?? true);
   const [sound, setSound] = useState(pet?.sound ?? true);
@@ -49,6 +50,7 @@ export default function PetSection({
     setSize(pet.size);
     setAlwaysOnTop(pet.alwaysOnTop);
     setRandomActions(pet.randomActions);
+    setAutoWalk(pet.autoWalk ?? true);
     setChatter(pet.chatter);
     setLinkContacts(pet.linkContacts ?? true);
     setSound(pet.sound ?? true);
@@ -238,6 +240,14 @@ export default function PetSection({
           <span>闲下来会自己走路、打瞌睡、工作或玩耍。</span>
         </div>
         <ToggleSwitch checked={randomActions} onChange={async (next) => { setRandomActions(next); await save({ randomActions: next }); }} label="随机动作" disabled={busy !== ""} />
+      </div>
+
+      <div className="settings-row compact">
+        <div className="settings-row-label">
+          <b>自动走位</b>
+          <span>闲下来自己走到别处。关掉后只在原地做动作、说话，你手动拖它仍可以。</span>
+        </div>
+        <ToggleSwitch checked={autoWalk} onChange={async (next) => { setAutoWalk(next); await save({ autoWalk: next }); }} label="自动走位" disabled={busy !== ""} />
       </div>
 
       <div className="settings-row compact">

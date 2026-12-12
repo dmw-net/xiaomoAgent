@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
+import { useExitVisible } from "../../hooks/useExitVisible";
 import { chatApi, settingsApi } from "../../api";
 import type { PetSettings } from "../../types";
 import { getPetWindowMoveGeneration, getPetWindowPosition, hidePetWindow, isPetRuntime, movePetWindow, openAssistantInMainWindow, resizePetWindow, setPetAlwaysOnTop, setPetHit, showMainWindow, startPetDragging, takePetDragRelease } from "../../lib/pet-window";
@@ -62,6 +63,31 @@ const ANIM_CATS: ReadonlyArray<{ label: string; pool: readonly string[] }> = [
   { label: "吃饭", pool: skin.eat },
 ];
 
+/** 右键菜单展开所需的最小窗口盒（逻辑像素）。主菜单约 160 宽、飞出子面板 184 宽，
+ *  再加两侧留白；高按 9 个 38px 菜单项 + padding。数值只用于「扩窗是否够放」，
+ *  飞出面板的实际落点仍由 DOM 实测决定（见下方 flyout 定位 effect）。 */
+const MENU_BOX = { w: 560, h: 400 };
+const FLYOUT_W = 184;
+const FLYOUT_H = 280;
+
+/**
+ * 菜单展开时的窗口尺寸与左上角。Tauri 的 set_size 保持左上角、只向右下扩；
+ * 桌宠被钳到整屏边缘时，右下空间不够，菜单就会伸出屏幕被 OS 裁掉。
+ * 这里把窗口往左上挪进屏幕，调用方给 .pet-root 反向 translate 补偿——
+ * 宠物视觉位置不动，菜单却完整落在屏幕内（dsh-pet 的「窗口零移动」体验）。
+ */
+function menuWindowBox(pos: { x: number; y: number }, size: number, screen: Bounds): { x: number; y: number; w: number; h: number } {
+  const baseH = Math.round(size * PET_HEIGHT_RATIO);
+  const w = Math.max(size, MENU_BOX.w);
+  const h = Math.max(baseH, MENU_BOX.h);
+  return {
+    w,
+    h,
+    x: Math.min(pos.x, Math.max(0, screen.width - w)),
+    y: Math.min(pos.y, Math.max(0, screen.height - h)),
+  };
+}
+
 function screenSize(): Bounds {
   // screen.width/height 是逻辑像素（DIP），与指针 client 坐标和 Tauri LogicalPosition 同单位。
   // availWidth/Height 会扣掉任务栏等工作区，导致右侧任务栏把桌宠活动范围截短。
@@ -112,17 +138,45 @@ export default function PetView({ variant = "window", externalSettings }: {
   const [bubble, setBubble] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  /** 动作点播子菜单：内嵌=飞出面板（贴「动作」项右侧），独立窗口=菜单内手风琴（窗口太小飞不出去）。 */
+  /** 动作点播子菜单：dsh-pet 式两级飞出（分类面板 → 动画名面板），两种形态共用。 */
   const [animOpen, setAnimOpen] = useState(false);
   const [animCatOpen, setAnimCatOpen] = useState<string | null>(null);
+  /** 一级分类面板落点；二级动画面板落点按触发分类项实测，避免盖回父面板。 */
   const [flyoutPos, setFlyoutPos] = useState<{ left: number; top: number } | null>(null);
+  const [animFlyoutPos, setAnimFlyoutPos] = useState<{ left: number; top: number } | null>(null);
+  /**
+   * 主菜单左上角（容器坐标：独立窗=窗口局部，内嵌=视口）。
+   * dsh-pet 同款：贴宠物右侧展开、右侧不足翻左侧，再钳进容器；
+   * 不再写死窗口中心（贴右边缘时菜单会「跳到中间」）。null = 量测前用宠物锚点兜底。
+   */
+  const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null);
+  /** 菜单开着时窗口临时扩/挪，给 .pet-root 的反向平移补偿（宠物视觉位置不动）。 */
+  const [menuOffset, setMenuOffset] = useState({ x: 0, y: 0 });
+  /** 菜单打开前的窗口左上角；关菜单时据此还原（扩窗/挪窗都是临时态）。 */
+  const menuBackRef = useRef<{ x: number; y: number } | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const animBtnRef = useRef<HTMLButtonElement | null>(null);
+  /** 一级分类面板 / 二级动画面板的 DOM，供定位与 hover 收起链使用。 */
+  const catFlyoutRef = useRef<HTMLDivElement | null>(null);
+  const animFlyoutRef = useRef<HTMLDivElement | null>(null);
+  /** 当前 hover 的分类项，二级面板按它定位（不以「动作」按钮为基准，否则会盖回父面板）。 */
+  const animCatBtnRef = useRef<HTMLButtonElement | null>(null);
+  const hitRef = useRef<HTMLDivElement | null>(null);
+  /** 鼠标整体离开菜单树的软定时（dsh-pet：200ms，期间任一面板 mouseover 取消）。 */
+  const menuLeaveTimerRef = useRef<number | null>(null);
+  /**
+   * 只有鼠标真的进入过菜单树之后，离开才关。dsh-pet 菜单弹在右键坐标上、开局就盖住
+   * 鼠标，所以它的 mouseover 立即进入；本实现菜单弹在宠物旁边、鼠标在宠物上（菜单外），
+   * 若开局就允许 leave 关闭，用户右键后动一下鼠标（还没碰到菜单）就会被关掉并复原窗口。
+   */
+  const menuEverEnteredRef = useRef(false);
   /** 开关菜单的唯一入口：ref 同步置位——事件处理器里随后调用的守卫读 ref 才不吃旧值。 */
   const setMenu = useCallback((open: boolean): void => {
     menuOpenRef.current = open;
     setMenuOpen(open);
   }, []);
+  /** 菜单退场：入口/退场都走 CSS，节点等淡出播完再卸载（pitfalls 1.4）。 */
+  const menuExit = useExitVisible(menuOpen, "petMenuOut");
   const [pos, setPos] = useState({ x: 0, y: 0 });
 
   const settingsRef = useRef<PetSettings | null>(null);
@@ -619,24 +673,130 @@ export default function PetView({ variant = "window", externalSettings }: {
     if (gameRef.current?.isRunning()) haltGame();
   }, [haltGame]);
 
-  // 飞出面板定位：贴主菜单右侧展开（右侧放不下翻到左侧），垂直对齐「动作」项并钳进视口。
-  // 必须挂在 hooks 区（提前 return 之前）：放渲染段后面就是 React #310 少 hooks 崩溃。
+  /**
+   * 主菜单落点（dsh-pet pickPanelPosition 同款）：贴宠物右侧展开，右侧放不下翻到左侧，
+   * 再钳进容器。菜单 DOM 在 .pet-menu-backdrop（inset:0）里，内联 left/top 是容器局部坐标：
+   * - 独立窗：.pet-root 带 translate(menuOffset) 把宠物视觉固定在原位，宠物在窗口局部
+   *   坐标就是 (menuOffset.x, menuOffset.y)——从它算锚点，菜单才不会写死窗口中心「跳到中间」。
+   * - 内嵌：菜单 portal 到 body，容器就是视口，宠物锚点 = pos。
+   * 量测真实 rect（项数/字体变化不写死尺寸），两方向都钳；退场期间不重算（宠物可能已被复原）。
+   */
+  useLayoutEffect(() => {
+    if (!menuOpen || menuExit.closing || !settings) return;
+    const el = menuRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const pad = 8;
+    const gap = 6;
+    const petW = settings.size;
+    const petH = Math.round(settings.size * PET_HEIGHT_RATIO);
+    const petLeft = inline ? pos.x : menuOffset.x;
+    const petTop = inline ? pos.y : menuOffset.y;
+    const cw = inline ? window.innerWidth : Math.max(petW + rect.width + gap + pad * 2, MENU_BOX.w);
+    const ch = inline ? window.innerHeight : Math.max(petH, rect.height + pad * 2);
+    const clamp = (v: number, span: number, size: number): number =>
+      Math.max(pad, Math.min(v, Math.max(pad, span - size - pad)));
+    let left = petLeft + petW + gap;
+    if (left + rect.width > cw - pad) {
+      const flipped = petLeft - rect.width - gap;
+      left = flipped >= pad ? flipped : clamp(left, cw, rect.width);
+    }
+    const top = clamp(petTop, ch, rect.height);
+    setMenuPos((prev) =>
+      prev && Math.abs(prev.left - left) < 0.5 && Math.abs(prev.top - top) < 0.5 ? prev : { left, top });
+  }, [inline, menuOpen, menuExit.closing, pos.x, pos.y, menuOffset.x, menuOffset.y, settings]);
+
+  /**
+   * 两级飞出面板定位（dsh-pet 式）：子面板以**父面板**为基准往右摆，右侧放不下翻到左侧，
+   * 垂直对齐触发项，钳进视口。以父面板而非触发项为翻转基准——触发项长在父面板里，
+   * 按它往左翻必然盖回父面板（position.ts 的同一条教训）。
+   * 两种形态都要算——独立窗曾在这里 !inline 早退，「动作」点了完全没反应（死代码）。
+   * 必须挂在 hooks 区（提前 return 之前）：放渲染段后面就是 React #310 少 hooks 崩溃。
+   */
   useEffect(() => {
-    if (!animOpen || !inline) { setFlyoutPos(null); return; }
+    if (!animOpen) {
+      setFlyoutPos(null);
+      setAnimFlyoutPos(null);
+      return;
+    }
     const timer = window.setTimeout(() => {
       const menu = menuRef.current;
       const btn = animBtnRef.current;
       if (!menu || !btn) { setFlyoutPos(null); return; }
       const m = menu.getBoundingClientRect();
       const b = btn.getBoundingClientRect();
-      const subW = 184;
-      let left = m.right + 6;
-      if (left + subW > window.innerWidth - 8) left = Math.max(8, m.left - subW - 6);
-      const top = Math.max(8, Math.min(b.top, window.innerHeight - 8 - 280));
-      setFlyoutPos({ left, top });
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const vwClamp = (left: number): number => Math.max(8, Math.min(left, vw - 8 - FLYOUT_W));
+      // 一级：贴主菜单右侧，放不下翻到左侧。
+      let left = m.right + 4;
+      if (left + FLYOUT_W > vw - 8) left = m.left - 4 - FLYOUT_W;
+      const top = Math.max(8, Math.min(b.top, vh - 8 - FLYOUT_H));
+      setFlyoutPos({ left: vwClamp(left), top });
     }, 30);
     return () => window.clearTimeout(timer);
-  }, [animOpen, animCatOpen, inline]);
+  }, [animOpen, inline]);
+
+  // 二级动画面板：以一级面板为基准，hover 到分类项时重算；右侧不足翻左侧，垂直对齐该项。
+  useEffect(() => {
+    if (!animOpen || !animCatOpen) { setAnimFlyoutPos(null); return; }
+    const timer = window.setTimeout(() => {
+      const parent = catFlyoutRef.current;
+      const item = animCatBtnRef.current;
+      if (!parent || !item) { setAnimFlyoutPos(null); return; }
+      const p = parent.getBoundingClientRect();
+      const it = item.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const clampLeft = (v: number): number => Math.max(8, Math.min(v, vw - 8 - FLYOUT_W));
+      let left = p.right + 4;
+      if (left + FLYOUT_W > vw - 8) left = p.left - 4 - FLYOUT_W;
+      const top = Math.max(8, Math.min(it.top, vh - 8 - FLYOUT_H));
+      setAnimFlyoutPos({ left: clampLeft(left), top });
+    }, 20);
+    return () => window.clearTimeout(timer);
+  }, [animOpen, animCatOpen]);
+
+  /**
+   * 长列表滚动与贴边：上面定位用 FLYOUT_H 作估算高度，实际面板项数可能远超它
+   * （dsh-pet 的动画池几十项）。CSS 已给 max-height: calc(100vh - 16px) + overflow-y:auto
+   * 让面板内部可滚，但 top 若按估算高度钳，面板底部会伸出视口——滚了也看不到一半。
+   * 这里在面板渲染后量测真实高度，把 top 重新钳到「视口 - 实际高」，短列表不动。
+   */
+  useLayoutEffect(() => {
+    if (!flyoutPos) return;
+    const el = catFlyoutRef.current;
+    if (!el) return;
+    // 面板高度变化时（展开分类、长列表渲染、视口缩放）重新钳 top。
+    const fit = (): void => {
+      const h = el.getBoundingClientRect().height;
+      const fitted = Math.max(8, Math.min(flyoutPos.top, window.innerHeight - 8 - h));
+      if (Math.abs(fitted - flyoutPos.top) > 0.5) {
+        setFlyoutPos((prev) => (prev ? { ...prev, top: fitted } : prev));
+      }
+    };
+    fit();
+    const ro = new ResizeObserver(fit);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [animOpen, flyoutPos?.top, flyoutPos?.left]);
+
+  useLayoutEffect(() => {
+    if (!animFlyoutPos) return;
+    const el = animFlyoutRef.current;
+    if (!el) return;
+    const fit = (): void => {
+      const h = el.getBoundingClientRect().height;
+      const fitted = Math.max(8, Math.min(animFlyoutPos.top, window.innerHeight - 8 - h));
+      if (Math.abs(fitted - animFlyoutPos.top) > 0.5) {
+        setAnimFlyoutPos((prev) => (prev ? { ...prev, top: fitted } : prev));
+      }
+    };
+    fit();
+    const ro = new ResizeObserver(fit);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [animCatOpen, animFlyoutPos?.top, animFlyoutPos?.left]);
 
   /** 非循环动画播完的接续：待机链、睡觉三段链、其余 settle。 */
   const onAnimEnded = useCallback((): void => {
@@ -678,17 +838,19 @@ export default function PetView({ variant = "window", externalSettings }: {
 
   useEffect(() => {
     if (!settings?.randomActions || !settings.enabled) return;
+    const canWalk = settings.autoWalk !== false;
     const timer = window.setInterval(() => {
       if (dragRef.current || menuOpenRef.current || modeRef.current !== "idle") return;
       const roll = Math.random();
       // 不把「睡觉」放进随机池：睡下后要等人点醒，随机睡死不符合陪伴的直觉。
-      if (roll < 0.36) startWalk();
-      else if (roll < 0.66) startWork();
-      else if (roll < 0.92) startPlay();
+      // 自动走位关掉时，原本走位的概率改走「原地说话」（仍不动位置），其余阈值不变。
+      if (canWalk && roll < 0.36) startWalk();
+      else if (roll >= 0.36 && roll < 0.66) startWork();
+      else if (roll >= 0.66 && roll < 0.92) startPlay();
       else say(randomPhrase(), 2200);
     }, 18_000);
     return () => window.clearInterval(timer);
-  }, [dragRef, menuOpenRef, mode, say, settings?.enabled, settings?.randomActions, startPlay, startWalk, startWork]);
+  }, [dragRef, menuOpenRef, mode, say, settings?.enabled, settings?.randomActions, settings?.autoWalk, startPlay, startWalk, startWork]);
 
   useEffect(() => {
     if (!settings?.chatter || !settings.enabled) return;
@@ -983,17 +1145,32 @@ export default function PetView({ variant = "window", externalSettings }: {
     setAnimOpen(false);
     setAnimCatOpen(null);
     setFlyoutPos(null);
+    setAnimFlyoutPos(null);
+    setMenuPos(null); // 清掉上次落点，量测 effect 会按当前宠物位置重算
+    menuEverEnteredRef.current = false; // 新菜单：鼠标是否进过要重新判定
     setMenu(true);
-    // 独立窗口：菜单比宠物窗大——向右下扩窗给菜单与飞出子面板腾地方（关菜单时复原）。
-    // 扩窗期间钩子几何（按宠物盒算）失真，直接 pushHitRect(true) 全窗放行，关菜单交还。
-    // 吃白饭进行中窗口已是游戏场尺寸（比菜单需求大得多），不再改尺寸——
-    // 这里任何 set_size 都会把游戏场裁掉（计分牌只剩底部一截戳进窗口顶）。
     if (!inline) {
-      const pet = settingsRef.current;
-      if (pet && !gameActiveRef.current) {
-        const growW = Math.max(0, 270 - Math.round(pet.size / 2));
-        void resizePetWindow(pet.size + growW, Math.round(pet.size * PET_HEIGHT_RATIO) + 240);
+      // 开菜单前停住飞行中的宠物（dsh-pet stopThrow 同款）：菜单/飞出面板是窗口内
+      // 静态布局，宠物继续滑走会和它错位。就地落位，不弹回角落。
+      if (flingRef.current !== null) {
+        cancelFling();
+        savePosition(posRef.current.x, posRef.current.y);
       }
+      // 吃白饭进行中窗口已是游戏场尺寸（比菜单需求大得多），不再改尺寸——
+      // 这里任何 set_size 都会把游戏场裁掉（计分牌只剩底部一截戳进窗口顶）。
+      const pet = settingsRef.current;
+      // 浏览器 dev 里没有真实窗口可挪，补偿平移与 resize/move 都只在 Tauri 外壳生效。
+      if (pet && !gameActiveRef.current && isPetRuntime()) {
+        const box = menuWindowBox(posRef.current, pet.size, screenSize());
+        menuBackRef.current = { x: posRef.current.x, y: posRef.current.y };
+        // 扩窗/挪窗是临时态：给 .pet-root 反向平移补偿，宠物视觉位置不动。
+        setMenuOffset({ x: posRef.current.x - box.x, y: posRef.current.y - box.y });
+        void resizePetWindow(box.w, box.h);
+        if (box.x !== posRef.current.x || box.y !== posRef.current.y) {
+          void movePetWindow(box.x, box.y, getPetWindowMoveGeneration());
+        }
+      }
+      // 扩窗期间钩子几何（按宠物盒算）失真，全窗放行；关菜单/退场结束交还。
       pushHitRect(true);
     }
   };
@@ -1068,6 +1245,89 @@ export default function PetView({ variant = "window", externalSettings }: {
     }
   };
 
+  // 菜单开关与退场复原：必须在提前 return 之前定义——否则首次渲染 settings 未到时
+  // 少调用这几个 hook，随后设置到达就会触发 React「Rendered more hooks」崩溃。
+  const closeMenu = useCallback((): void => {
+    // 统一收口：任何关闭路径都先撤掉软定时，避免退场后又触发一次关闭。
+    if (menuLeaveTimerRef.current !== null) {
+      window.clearTimeout(menuLeaveTimerRef.current);
+      menuLeaveTimerRef.current = null;
+    }
+    menuEverEnteredRef.current = false;
+    setMenu(false);
+    setAnimOpen(false);
+    setAnimCatOpen(null);
+    setFlyoutPos(null);
+    setAnimFlyoutPos(null);
+    setMenuPos(null);
+    // 扩窗/挪窗的复原交给退场结束的 effect：菜单还在淡出时就把窗缩回去会当场裁掉它。
+    // 吃白饭进行中尺寸不动：游戏场还开着，复原交给 haltGame 的收场路径。
+  }, [setMenu]);
+
+  /**
+   * 鼠标整体离开菜单树的软关闭（dsh-pet mount.ts 同款）：主菜单 + 两级飞出面板
+   * 共用同一个 leaveTimer——任一面板 mouseleave 起 200ms 定时器，期间任一面板
+   * mouseover（含面板间 4px 缝隙的重新进入）取消。到点才 closeMenu。
+   * 面板 portal 到 body、主菜单在窗口里，不共享 DOM 容器，只能靠 ref 共享定时器。
+   */
+  const menuLeave = useCallback((): void => {
+    if (!menuEverEnteredRef.current) return; // 还没进过菜单：鼠标本来就在宠物上，不能算「离开」
+    if (menuLeaveTimerRef.current !== null) window.clearTimeout(menuLeaveTimerRef.current);
+    menuLeaveTimerRef.current = window.setTimeout(() => {
+      menuLeaveTimerRef.current = null;
+      closeMenu();
+    }, 200);
+  }, [closeMenu]);
+  const menuEnter = useCallback((): void => {
+    menuEverEnteredRef.current = true;
+    if (menuLeaveTimerRef.current !== null) {
+      window.clearTimeout(menuLeaveTimerRef.current);
+      menuLeaveTimerRef.current = null;
+    }
+  }, []);
+
+  // 菜单退场播完再复原窗口：缩窗、挪回原位、交还 hit 都在这里，避免淡出被裁。
+  useEffect(() => {
+    if (inline || menuExit.visible || menuBackRef.current === null) return;
+    const back = menuBackRef.current;
+    menuBackRef.current = null;
+    setMenuOffset({ x: 0, y: 0 });
+    // 菜单之后紧接着开了吃白饭：扩窗与 hit 由 startGame / haltGame 接管，这里不插手。
+    if (gameActiveRef.current) return;
+    const pet = settingsRef.current;
+    if (pet) {
+      void resizePetWindow(pet.size, Math.round(pet.size * PET_HEIGHT_RATIO));
+      void movePetWindow(back.x, back.y, getPetWindowMoveGeneration());
+    }
+    pushHitRect(false);
+  }, [inline, menuExit.visible, pushHitRect]);
+
+  // 卸载兜底：软定时器持有关闭回调，组件没了必须撤掉，否则空转一次 setState。
+  useEffect(() => () => {
+    if (menuLeaveTimerRef.current !== null) {
+      window.clearTimeout(menuLeaveTimerRef.current);
+      menuLeaveTimerRef.current = null;
+    }
+  }, []);
+
+  // Esc 只由最上层菜单消费（捕获阶段），打开时焦点进菜单、关闭归还命中层。
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onKey = (e: globalThis.KeyboardEvent): void => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeMenu();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    menuRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      hitRef.current?.focus();
+    };
+  }, [menuOpen, closeMenu]);
+
   if (!settings) {
     return <div className="pet-root pet-loading" role="status">桌宠加载中…</div>;
   }
@@ -1092,61 +1352,77 @@ export default function PetView({ variant = "window", externalSettings }: {
     onKeyDown,
   } as const;
 
-  /** 动作点播的「分类 → 手风琴展开动画名」行组：飞出面板与窗口手风琴共用。 */
-  const animCatRows = (openCat: string | null, onToggleCat: (label: string) => void, onPlay: (name: string) => void): JSX.Element => (
+  /** 动作点播的分类行（一级面板）：hover 展开二级动画面板，叶子项 hover 收起子链。 */
+  const animCatRows = (): JSX.Element => (
     <>
       {ANIM_CATS.map((cat) => (
-        <div key={cat.label}>
-          <button type="button" className="pet-menu-sub" role="menuitem" onClick={() => onToggleCat(cat.label)}>
-            {cat.label} {openCat === cat.label ? "▾" : "▸"}
-          </button>
-          {openCat === cat.label && cat.pool.map((name) => (
-            <button key={name} type="button" className="pet-menu-sub2" role="menuitem" onClick={() => onPlay(name)}>
-              {animLabel(name)}
-            </button>
-          ))}
-        </div>
+        <button key={cat.label} type="button" role="menuitem"
+          ref={(el) => { if (cat.label === animCatOpen) animCatBtnRef.current = el; }}
+          onMouseEnter={() => setAnimCatOpen(cat.label)}
+          onClick={() => setAnimCatOpen(cat.label)}>
+          {cat.label} <span className="pet-menu-arrow">▸</span>
+        </button>
       ))}
     </>
   );
 
-  // 右键菜单：动作点播是**手风琴展开**（「动作」→ 分类 → 动画名逐级展开在菜单内），
-  // 不整页覆盖主页——独立窗口的菜单被困在宠物窗里，飞出式子菜单会被窗沿裁掉。
+  // 右键菜单：「动作 ▸」展开两级飞出面板（分类 → 动画名平铺右飞），两种形态共用；
+  // 独立窗开菜单时临时扩窗+挪窗+反向平移补偿，面板 portal 到 body，不会被窗沿裁掉。
+  // 叶子项 hover 收起二级动画面板链（原版同款：进入叶子即收掉已展开的子面板）。
+  const leafEnter = (): void => { if (animCatOpen) setAnimCatOpen(null); };
   const menuItems = (
     <>
-      <button type="button" role="menuitem" onClick={() => menuAction("hello")}>打个招呼</button>
-      <button type="button" role="menuitem" onClick={() => menuAction("whisper")}>碎碎念</button>
-      <button type="button" role="menuitem" onClick={() => menuAction("eat")}>{gameOn ? "不吃了" : "吃白饭"}</button>
-      <button type="button" role="menuitem" onClick={() => menuAction("chat")}>找小茉聊聊</button>
-      <button type="button" role="menuitem" onClick={() => menuAction("sleep")}>
+      <button type="button" role="menuitem" onMouseEnter={leafEnter} onClick={() => menuAction("hello")}>打个招呼</button>
+      <button type="button" role="menuitem" onMouseEnter={leafEnter} onClick={() => menuAction("whisper")}>碎碎念</button>
+      <button type="button" role="menuitem" onMouseEnter={leafEnter} onClick={() => menuAction("eat")}>{gameOn ? "不吃了" : "吃白饭"}</button>
+      <button type="button" role="menuitem" onMouseEnter={leafEnter} onClick={() => menuAction("chat")}>找小茉聊聊</button>
+      <button type="button" role="menuitem" onMouseEnter={leafEnter} onClick={() => menuAction("sleep")}>
         {mode === "sleep" ? "叫醒" : "睡觉"}
       </button>
       <button type="button" role="menuitem" ref={animBtnRef}
+        aria-haspopup="menu" aria-expanded={animOpen}
         onMouseEnter={() => setAnimOpen(true)}
-        onClick={() => setAnimOpen(!animOpen)}>
+        onClick={() => setAnimOpen(true)}>
         动作 ▸
       </button>
-      {!inline && <button type="button" role="menuitem" onClick={() => menuAction("main")}>显示主界面</button>}
-      <button type="button" role="menuitem" onClick={() => menuAction("home")}>回到右下角</button>
-      <button type="button" role="menuitem" onClick={() => menuAction("hide")}>退出桌宠</button>
+      {!inline && <button type="button" role="menuitem" onMouseEnter={leafEnter} onClick={() => menuAction("main")}>显示主界面</button>}
+      <button type="button" role="menuitem" onMouseEnter={leafEnter} onClick={() => menuAction("home")}>回到右下角</button>
+      <button type="button" role="menuitem" onMouseEnter={leafEnter} onClick={() => menuAction("hide")}>退出桌宠</button>
     </>
   );
 
-  const closeMenu = (): void => {
-    setMenu(false);
-    setAnimOpen(false);
-    setAnimCatOpen(null);
-    setFlyoutPos(null);
-    // 独立窗口：菜单开着时曾向右下扩窗（给菜单/飞出面板腾地方），关菜单复原回宠物盒。
-    // 吃白饭进行中不动尺寸：游戏场还开着，复原交给 haltGame 的收场路径。
-    if (!inline) {
-      const pet = settingsRef.current;
-      if (pet && !gameActiveRef.current) {
-        void resizePetWindow(pet.size, Math.round(pet.size * PET_HEIGHT_RATIO));
-      }
-      pushHitRect(false);
-    }
-  };
+  /**
+   * 动作点播的两级飞出面板（dsh-pet 式）：分类面板 → 动画名面板，都是平铺列表、向右飞出。
+   * 两种形态都 portal 到 body——独立窗菜单期 .pet-root 带反向平移补偿，fixed 后代会被
+   * 它变成包含块；portal 出去坐标才是真正的视口坐标。
+   */
+  const flyout = animOpen ? (
+    <>
+      {flyoutPos && createPortal(
+        <div ref={catFlyoutRef} className="pet-menu pet-menu-flyout" role="menu" aria-label="动作分类"
+          style={{ left: flyoutPos.left, top: flyoutPos.top }}
+          onMouseEnter={menuEnter} onMouseLeave={menuLeave}
+          onClick={(e) => e.stopPropagation()}>
+          {animCatRows()}
+        </div>,
+        document.body,
+      )}
+      {animCatOpen && animFlyoutPos && createPortal(
+        <div ref={animFlyoutRef} className="pet-menu pet-menu-flyout" role="menu" aria-label="动画名"
+          style={{ left: animFlyoutPos.left, top: animFlyoutPos.top }}
+          onMouseEnter={menuEnter} onMouseLeave={menuLeave}
+          onClick={(e) => e.stopPropagation()}>
+          {(ANIM_CATS.find((c) => c.label === animCatOpen)?.pool ?? []).map((name) => (
+            <button key={name} type="button" role="menuitem"
+              onClick={() => menuAction("play-anim", name)}>
+              {animLabel(name)}
+            </button>
+          ))}
+        </div>,
+        document.body,
+      )}
+    </>
+  ) : null;
 
   return (
     <div
@@ -1166,8 +1442,11 @@ export default function PetView({ variant = "window", externalSettings }: {
           width: `${settings.size}px`,
           height: `${Math.round(settings.size * PET_HEIGHT_RATIO)}px`,
           transform: `translate(${Math.round(pos.x)}px, ${Math.round(pos.y)}px)`,
+        } : (menuOffset.x !== 0 || menuOffset.y !== 0) ? {
+          // 菜单期窗口被挪进屏幕：反向平移补偿，宠物视觉位置不动（flyout 已 portal 到 body）。
+          transform: `translate(${menuOffset.x}px, ${menuOffset.y}px)`,
         } : {}),
-      } as CSSProperties}
+      } as unknown as CSSProperties}
     >
       {bubble && <div className="pet-bubble" role="status">{bubble}</div>}
       <div ref={stageRef} className="pet-stage">
@@ -1180,43 +1459,60 @@ export default function PetView({ variant = "window", externalSettings }: {
           onError={() => setVideoFailed(true)}
         />
       </div>
-      <div className="pet-hit" {...interactiveProps} />
-      {menuOpen && (inline ? (
+      <div ref={hitRef} className="pet-hit" {...interactiveProps} />
+      {menuExit.visible && (inline ? (
         // 内嵌形态的菜单背板要盖住整个主窗口：portal 到 body，避开 fixed 在
         // transform 祖先里被当包含块的坑（与全站浮层 portal 到 body 同一规矩）。
         createPortal(
-          <div className="pet-menu-backdrop is-inline" onClick={closeMenu}
+          <div className="pet-menu-backdrop is-inline"
+            data-closing={menuExit.closing ? "" : undefined}
+            aria-hidden={menuExit.closing || undefined}
+            onClick={closeMenu}
             onContextMenu={(e) => { e.preventDefault(); closeMenu(); }}>
             <div ref={menuRef} className="pet-menu is-inline" role="menu" aria-label="桌宠菜单"
-              style={{ left: Math.round(pos.x + settings.size / 2), top: Math.round(pos.y + Math.round(settings.size * PET_HEIGHT_RATIO) / 2) }}
+              data-closing={menuExit.closing ? "" : undefined}
+              aria-hidden={menuExit.closing || undefined}
+              onAnimationEnd={menuExit.onAnimationEnd}
+              onMouseEnter={menuEnter} onMouseLeave={menuLeave}
+              style={{
+                // JS 量测落点优先；量测前先贴宠物右侧兜底（不再写死角色中心 + translate(-50%,-50%)）。
+                left: Math.round(menuPos?.left ?? pos.x + settings.size + 6),
+                top: Math.round(menuPos?.top ?? pos.y),
+              }}
               onClick={(e) => e.stopPropagation()}>
               {menuItems}
             </div>
-            {animOpen && flyoutPos && (
-              <div className="pet-menu pet-menu-flyout" role="menu" aria-label="动作点播"
-                style={{ left: flyoutPos.left, top: flyoutPos.top }}
-                onClick={(e) => e.stopPropagation()}>
-                {animCatRows(animCatOpen, (l) => setAnimCatOpen(animCatOpen === l ? null : l), (name) => menuAction("play-anim", name))}
-              </div>
-            )}
+            {flyout}
           </div>,
           document.body,
         )
       ) : (
-        <div className="pet-menu-backdrop" onClick={closeMenu}
-          onContextMenu={(e) => { e.preventDefault(); closeMenu(); }}>
-          <div ref={menuRef} className="pet-menu" role="menu" aria-label="桌宠菜单"
-            onClick={(e) => e.stopPropagation()}>
-            {menuItems}
-          </div>
-          {animOpen && flyoutPos && (
-            <div className="pet-menu pet-menu-flyout" role="menu" aria-label="动作点播"
-              style={{ left: flyoutPos.left, top: flyoutPos.top }}
+        // 独立窗主菜单也必须 portal 到 body：.pet-root 在菜单期带 translate(menuOffset)
+        // 反向平移补偿，菜单留在 root 里会被再平移一次（锚点已按 menuOffset 算过），
+        // 贴右边缘时翻左算出 left:254 却渲染在 654——「又跳回右边」。portal 到 body
+        // 才与飞出面板同处视口坐标，锚点只算一次。
+        createPortal(
+          <div className="pet-menu-backdrop is-window"
+            data-closing={menuExit.closing ? "" : undefined}
+            aria-hidden={menuExit.closing || undefined}
+            onClick={closeMenu}
+            onContextMenu={(e) => { e.preventDefault(); closeMenu(); }}>
+            <div ref={menuRef} className="pet-menu" role="menu" aria-label="桌宠菜单"
+              data-closing={menuExit.closing ? "" : undefined}
+              aria-hidden={menuExit.closing || undefined}
+              onAnimationEnd={menuExit.onAnimationEnd}
+              onMouseEnter={menuEnter} onMouseLeave={menuLeave}
+              style={{
+                left: Math.round(menuPos?.left ?? menuOffset.x + settings.size + 6),
+                top: Math.round(menuPos?.top ?? menuOffset.y),
+              }}
               onClick={(e) => e.stopPropagation()}>
-              {animCatRows(animCatOpen, (l) => setAnimCatOpen(animCatOpen === l ? null : l), (name) => menuAction("play-anim", name))}
+              {menuItems}
             </div>
-          )}
-        </div>
+            {flyout}
+          </div>,
+          document.body,
+        )
       ))}
     </div>
   );

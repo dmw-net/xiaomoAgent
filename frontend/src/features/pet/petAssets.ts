@@ -37,6 +37,31 @@ import youxianHenggaUrl from "../../assets/pet/dafayu/youxian-hengga.webm?url";
 import youyaNvpuwuUrl from "../../assets/pet/dafayu/youya-nvpuwu.webm?url";
 import yuandiMofangUrl from "../../assets/pet/dafayu/yuandi-zhuanxin-wan-mofang.webm?url";
 import yuandiPiaofuUrl from "../../assets/pet/dafayu/yuandi-piaofu-tabu.webm?url";
+// 第二批（dsh-pet 同形象，中文原名→拼音，见 CREDITS.md）：点击/玩耍/小动作/吃饭池扩充。
+import dianjiAojiaoUrl from "../../assets/pet/dafayu/dianji-aojiao-shengqi.webm?url";
+import dianjiNaoyangUrl from "../../assets/pet/dafayu/dianji-naoyang-gagexiao.webm?url";
+import luMaoUrl from "../../assets/pet/dafayu/lu-mao.webm?url";
+import wanShuiqiangUrl from "../../assets/pet/dafayu/wan-shuiqiang.webm?url";
+import chaiLiwuUrl from "../../assets/pet/dafayu/chai-liwu.webm?url";
+import bianGeziUrl from "../../assets/pet/dafayu/bian-gezi.webm?url";
+import chuiQiqiuUrl from "../../assets/pet/dafayu/chui-qiqiu.webm?url";
+import sanqiuPaojieUrl from "../../assets/pet/dafayu/sanqiu-paojie.webm?url";
+import xiaWuziqiUrl from "../../assets/pet/dafayu/xia-wuziqi.webm?url";
+import dangQiuqianUrl from "../../assets/pet/dafayu/dang-qiuqian.webm?url";
+import qiMumaUrl from "../../assets/pet/dafayu/qi-muma.webm?url";
+import jingyuTupaopaoUrl from "../../assets/pet/dafayu/jingyu-tupaopao.webm?url";
+import chaodaShenlanyaoUrl from "../../assets/pet/dafayu/chaoda-shenlanyao.webm?url";
+import haqianLiantianUrl from "../../assets/pet/dafayu/haqian-liantian.webm?url";
+import zhaoJingziUrl from "../../assets/pet/dafayu/zhao-jingzi.webm?url";
+import beiXiaYitiaoUrl from "../../assets/pet/dafayu/bei-xia-yitiao.webm?url";
+import yuandiQiaojizhuomianUrl from "../../assets/pet/dafayu/yuandi-qiaojizhuomian.webm?url";
+import qingkuaiJiluUrl from "../../assets/pet/dafayu/qingkuai-jilu.webm?url";
+import gongzuoSikaoUrl from "../../assets/pet/dafayu/gongzuo-sikao-maopao.webm?url";
+import gongzuoQueyueUrl from "../../assets/pet/dafayu/gongzuo-queyue-qingzhu.webm?url";
+import dakouChilingshiUrl from "../../assets/pet/dafayu/dakou-chilingshi.webm?url";
+import chiXiguaUrl from "../../assets/pet/dafayu/chi-xigua.webm?url";
+import shuanHuoguoUrl from "../../assets/pet/dafayu/shuan-huoguo.webm?url";
+import chiBingqilinUrl from "../../assets/pet/dafayu/chi-bingqilin-ronghua.webm?url";
 import dafayuPortraitUrl from "../../assets/pet/dafayu/main-character.png?url";
 
 // ── 窗口贴合几何（实测数据，换素材要重测）────────────────
@@ -108,6 +133,30 @@ export const PET_ANIM_LABELS: Readonly<Record<string, string>> = {
   "youya-nvpuwu": "优雅女仆舞",
   "yuandi-zhuanxin-wan-mofang": "专心玩魔方",
   "youxian-hengga": "悠闲哼歌",
+  "dianji-aojiao-shengqi": "傲娇生气",
+  "dianji-naoyang-gagexiao": "挠痒咯咯笑",
+  "lu-mao": "撸猫",
+  "wan-shuiqiang": "玩水枪",
+  "chai-liwu": "拆礼物",
+  "bian-gezi": "变鸽子",
+  "chui-qiqiu": "吹气球",
+  "sanqiu-paojie": "三球抛接",
+  "xia-wuziqi": "下五子棋",
+  "dang-qiuqian": "荡秋千",
+  "qi-muma": "骑木马",
+  "jingyu-tupaopao": "鲸鱼吐泡泡",
+  "chaoda-shenlanyao": "超大伸懒腰",
+  "haqian-liantian": "哈欠连天",
+  "zhao-jingzi": "照镜子",
+  "bei-xia-yitiao": "被吓一跳",
+  "yuandi-qiaojizhuomian": "敲击桌面",
+  "qingkuai-jilu": "轻快记录",
+  "gongzuo-sikao-maopao": "思考冒泡",
+  "gongzuo-queyue-qingzhu": "雀跃庆祝",
+  "dakou-chilingshi": "大口吃零食",
+  "chi-xigua": "吃西瓜",
+  "shuan-huoguo": "涮火锅",
+  "chi-bingqilin-ronghua": "吃冰淇淋",
 };
 
 /** 动作显示名：清单里没有的键回退原名（新素材没登记也不至于摆拼音串给用户猜）。 */
@@ -176,6 +225,30 @@ const DAFAYU_VIDEOS: Readonly<Record<string, string>> = {
   "chiwancan": chiwancanUrl,
   "chi-token": chiTokenUrl,
   "toutou-chilingshi": toutouChilingshiUrl,
+  "dianji-aojiao-shengqi": dianjiAojiaoUrl,
+  "dianji-naoyang-gagexiao": dianjiNaoyangUrl,
+  "lu-mao": luMaoUrl,
+  "wan-shuiqiang": wanShuiqiangUrl,
+  "chai-liwu": chaiLiwuUrl,
+  "bian-gezi": bianGeziUrl,
+  "chui-qiqiu": chuiQiqiuUrl,
+  "sanqiu-paojie": sanqiuPaojieUrl,
+  "xia-wuziqi": xiaWuziqiUrl,
+  "dang-qiuqian": dangQiuqianUrl,
+  "qi-muma": qiMumaUrl,
+  "jingyu-tupaopao": jingyuTupaopaoUrl,
+  "chaoda-shenlanyao": chaodaShenlanyaoUrl,
+  "haqian-liantian": haqianLiantianUrl,
+  "zhao-jingzi": zhaoJingziUrl,
+  "bei-xia-yitiao": beiXiaYitiaoUrl,
+  "yuandi-qiaojizhuomian": yuandiQiaojizhuomianUrl,
+  "qingkuai-jilu": qingkuaiJiluUrl,
+  "gongzuo-sikao-maopao": gongzuoSikaoUrl,
+  "gongzuo-queyue-qingzhu": gongzuoQueyueUrl,
+  "dakou-chilingshi": dakouChilingshiUrl,
+  "chi-xigua": chiXiguaUrl,
+  "shuan-huoguo": shuanHuoguoUrl,
+  "chi-bingqilin-ronghua": chiBingqilinUrl,
 };
 
 /** 「吃白饭」玩法的道具图（碗/饭团，非动画）。 */
@@ -197,14 +270,14 @@ export const PET_SKINS = {
     sleepStart: "shuijiao-kaishi",
     sleepLoop: "shuijiao-xunhuan",
     sleepEnd: "shuijiao-qilai",
-    work: ["xie-daima", "gongzhuangtai-manglu-dianan", "chi-token"],
-    play: ["yuandi-zhuanxin-wan-mofang", "yaoshan-naliang", "youya-nvpuwu"],
-    eat: ["chibaifan", "chifan-wanfan", "chizaocan", "chiwucan", "chiwancan", "toutou-chilingshi"],
+    work: ["xie-daima", "gongzhuangtai-manglu-dianan", "chi-token", "qingkuai-jilu", "gongzuo-sikao-maopao", "gongzuo-queyue-qingzhu", "yuandi-qiaojizhuomian"],
+    play: ["yuandi-zhuanxin-wan-mofang", "yaoshan-naliang", "youya-nvpuwu", "lu-mao", "wan-shuiqiang", "chai-liwu", "bian-gezi", "chui-qiqiu", "sanqiu-paojie", "xia-wuziqi", "dang-qiuqian", "qi-muma", "jingyu-tupaopao"],
+    eat: ["chibaifan", "chifan-wanfan", "chizaocan", "chiwucan", "chiwancan", "toutou-chilingshi", "dakou-chilingshi", "chi-xigua", "shuan-huoguo", "chi-bingqilin-ronghua"],
     /** 吃白饭玩法的五段动画名（槽位契约同原版 config.jsonc：跑到底/追饭/期待/吃碗饭/吃饭团）。 */
     baifan: ["kaixin-xiaopao", "ceshen-jizao-pao", "qidai-kaifan", "chifan-wanfan", "chifantuan"],
-    click: ["dianji-huiying-kaixin-yuedong", "dianji-huiying-yuanqi-huishou", "dianji-huiying-haixiu-jingya"],
+    click: ["dianji-huiying-kaixin-yuedong", "dianji-huiying-yuanqi-huishou", "dianji-huiying-haixiu-jingya", "dianji-aojiao-shengqi", "dianji-naoyang-gagexiao"],
     drag: ["beishubiao-tuozhuai-xuankong-fankui"],
-    whisper: ["suisuinian-fadai-suisuinian", "youxian-hengga"],
+    whisper: ["suisuinian-fadai-suisuinian", "youxian-hengga", "chaoda-shenlanyao", "haqian-liantian", "zhao-jingzi", "bei-xia-yitiao"],
   },
 } as const satisfies Record<string, PetSkinAssets>;
 

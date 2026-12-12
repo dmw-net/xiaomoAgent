@@ -110,6 +110,8 @@ export type PetSettings = {
   size: number;
   alwaysOnTop: boolean;
   randomActions: boolean;
+  /** 自动走位：闲下来自己走向随机位置（关掉不影响其他随机动作与拖拽）。 */
+  autoWalk: boolean;
   chatter: boolean;
   /** 消息联动：小茉回复时进工作状态、联系人来消息时提示并可口跳转。 */
   linkContacts: boolean;

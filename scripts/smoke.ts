@@ -1757,6 +1757,25 @@ try {
     JSON.stringify(careState ?? null),
   );
   check("节拍带着具体的关注点而不是空话", (careState?.focus ?? "").trim().length > 0, careState?.focus ?? "");
+
+  // 格式锚必须压在对话回放**之后**：排在前面就等于没放——模型顺着剧情续写时，
+  // 最先被冲掉的恰恰是排在大段回放之前的那句「只输出 JSON」（网关也不认 response_format，见 pitfalls）。
+  const { buildDecideUserMessage } = await import("../src/mind/proactive.ts");
+  const decideMsg = buildDecideUserMessage("事实一行", "他：这段是很长的剧情回放", "\n（禁用词：示例）", "他");
+  check(
+    "主动判断的格式锚压在对话回放之后（是模型最后读到的东西）",
+    decideMsg.indexOf("最近的对话：") < decideMsg.indexOf("只输出一个 JSON 对象")
+      && decideMsg.indexOf("这段是很长的剧情回放") < decideMsg.indexOf("只输出一个 JSON 对象"),
+    JSON.stringify(decideMsg.slice(-70)),
+  );
+  check(
+    "禁用词约束没被格式锚顶掉（仍原样留在消息里）",
+    decideMsg.includes("（禁用词：示例）") && decideMsg.includes("他：这段是很长的剧情回放"),
+  );
+  check(
+    "格式锚按 ownerPron 点破「不是在跟他说话」",
+    decideMsg.includes("不是在跟他说话"),
+  );
   const pendingBoard = (await (await fetch(`${BASE}/api/proactive/tasks?limit=50&state=pending`)).json()).tasks as
     Array<{ kind: string }>;
   check(

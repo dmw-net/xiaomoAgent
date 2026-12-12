@@ -585,6 +585,39 @@ export function buildDecideSystem(ownerPron: string, imageGenOn = false, target?
 - emote_keyword：这条话适不适合配一个表情来收尾（比如撒娇、道歉、庆祝的场合）。写的是你想表达的那个反应词，不是文件名也不是标签名；系统会从她的表情库里挑最贴的一张，**挑不出贴的就只发文字**，所以拿不准就留空，别硬凑。` : ""}${venue}`;
 }
 
+/**
+ * 摊在判断那条 user 消息**最末尾**的格式锚。
+ *
+ * 为什么非得在末尾：规格（`buildDecideSystem`）拼在完整人设后面进 system，
+ * 而这条 user 消息的主体是大段对话回放——模型顺着剧情续写时，最先被冲掉的
+ * 就是排在前面那句「只输出 JSON」。把格式要求放到对话之后，是它最后读到的东西，
+ * 才压得住角色扮演的惯性；再显式点破「这一轮不是在跟${ownerPron}说话」，
+ * 去掉人设与「只输出 JSON」之间那个看似矛盾的地方。
+ *
+ * 代词跟 `ownerPron` 走（与 `buildDecideSystem`、历史回放同一口径）：写死「她」
+ * 或「用户」都会在性别与称呼上跟提示词其余部分打架。
+ * 不点名任何具体人设的输出符号（【】/[] 之类）——那是某个角色的习惯，不是通用格式。
+ *
+ * 同时这也是 `response_format` 指望不上时唯一的抓手：magpie 那类网关会静默丢弃
+ * 该字段（HTTP 200、无报错、正文照旧是散文），见 docs/pitfalls.md。
+ */
+function buildDecideTrailer(ownerPron: string): string {
+  return `（这一轮是后台判断，不是在跟${ownerPron}说话：上面的对话只是背景，不要续写剧情、不要描写动作或对话，也不要解释你在做什么。）
+
+只输出一个 JSON 对象：第一个字符是 {，最后一个字符是 }，中间不要代码块、不要 markdown、不要任何前后缀文字。字段与取值以上面的规格为准。`;
+}
+
+/**
+ * 判断那条 user 消息的唯一构造点。
+ *
+ * 两条不变量一起锁在这里，改顺序前先看回归断言：
+ * 1) 禁用词约束（bannedNote）原样留在消息里，不被格式锚顶掉、也不做事后替换；
+ * 2) 格式锚必须是**最后一段**——它排在对话回放前面就等于没放。
+ */
+export function buildDecideUserMessage(facts: string, contextText: string, bannedNote: string, ownerPron: string): string {
+  return `${facts}\n\n最近的对话：\n${contextText || "（最近没有对话）"}${bannedNote}\n\n${buildDecideTrailer(ownerPron)}`;
+}
+
 // ── 主流程 ────────────────────────────────────────────────────────
 
 export async function runProactiveCheck(
@@ -1030,10 +1063,11 @@ async function decideWithModel(
       : `这条消息如果说出口，会发到你们的私聊`,
   ].join("\n");
 
-  // 固定开销（系统提示词 + 这次检查的背景事实）先算清，剩下的空间才给历史。
+  // 固定开销（系统提示词 + 这次检查的背景事实 + 末尾的格式锚）先算清，剩下的空间才给历史。
   // 历史占比上限（联系人级）也要认：否则主动检查会带比正常回复更多的历史，两条路口径不一致。
   const room = Math.min(
-    inputBudget(contactModelSettings(contactId) ?? modelConfig()).room - estimateTokens(system) - estimateTokens(facts),
+    inputBudget(contactModelSettings(contactId) ?? modelConfig()).room
+      - estimateTokens(system) - estimateTokens(facts) - estimateTokens(buildDecideTrailer(ownerPron)),
     historyTokenCapFor(contactId, contactModelSettings(contactId) ?? modelConfig()),
   );
   const { kept: history } = trimHistoryToBudget(historyRows, (rows) => estimateTokens(saidBy(rows)) <= room);
@@ -1043,7 +1077,7 @@ async function decideWithModel(
   const bannedNote = bannedWordsNote(parseBannedWords(getContact(contactId)?.features.bannedWords ?? ""));
   const messages: ChatMessage[] = [
     { role: "system", content: system },
-    { role: "user", content: `${facts}\n\n最近的对话：\n${contextText || "（最近没有对话）"}${bannedNote}` },
+    { role: "user", content: buildDecideUserMessage(facts, contextText, bannedNote, ownerPron) },
   ];
   const raw = await callModelJson<{
     should?: unknown;

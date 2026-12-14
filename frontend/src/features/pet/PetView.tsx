@@ -67,6 +67,15 @@ const ANIM_CATS: ReadonlyArray<{ label: string; pool: readonly string[] }> = [
 const FLYOUT_W = 184;
 const FLYOUT_H = 280;
 
+/** 抛掷接触面参数（对齐 dsh-pet physics/constants）：法向低速就贴住、不再反弹。
+ *  没有这条，重力持续压向地面/墙时每帧都按恢复系数弹回，宠物会被弹离边缘并抖动
+ *  ——贴着右/下边缘松手时表现为「怎么都贴不到边」，正是笔记本尺寸下最明显。 */
+const FLING_RESTITUTION = 0.72;
+const FLING_REST_NORMAL = 40;   // 法向速度低于它就归零贴住（px/s）
+const FLING_REST_TANGENT = 15;  // 切向速度低于它判静止（px/s）
+const FLING_FRICTION = 8;       // 切向摩擦系数（每秒衰减比例）
+const FLING_GRAVITY = 2600;
+
 /**
  * 独立窗「窗口 ∩ 屏幕」的可见区（窗口局部坐标）。原版大窗模型下本体锚在余量
  * 中心、能贴屏幕边缘，窗口左上角反而可能跑到屏幕外（透明余区无所谓）；菜单/
@@ -941,30 +950,72 @@ export default function PetView({ variant = "window", externalSettings }: {
     const petHeight = Math.round(size * PET_HEIGHT_RATIO);
     const { width, height } = petBounds();
     const stageEl = stageRef.current;
+    const maxX = Math.max(0, width - size);
+    const maxY = Math.max(0, height - petHeight);
+    // 贴边松手（把宠物抵在墙角/边缘再松手）：朝墙的速度分量归零，让宠物就地贴住。
+    // 否则这点速度会走碰撞反弹把宠物从边缘弹开，看起来像「怎么都贴不到边」——
+    // 笔记本小屏上尤其明显（弹开几十像素就是一大截）。中段甩向墙不受影响，碰撞照常。
+    const at = posRef.current;
+    let ivx = vx;
+    let ivy = vy;
+    if (at.x <= 1 && ivx < 0) ivx = 0;
+    if (at.x >= maxX - 1 && ivx > 0) ivx = 0;
+    if (at.y <= 1 && ivy < 0) ivy = 0;
+    if (at.y >= maxY - 1 && ivy > 0) ivy = 0;
     const step = (t: number): void => {
       const last = lastFrameRef.current || t;
       const dt = Math.min(0.05, Math.max(0.001, (t - last) / 1000));
       lastFrameRef.current = t;
       let { x, y } = posRef.current;
       let { vx: cvx, vy: cvy } = velocityRef.current;
-      cvy += 2600 * dt;
+      // 接触本步：记录撞到哪几条边（左/右/上/下），供末端判静止。
+      const edges: Array<"left" | "right" | "top" | "bottom"> = [];
+      let landingImpact = 0;
+      cvy += FLING_GRAVITY * dt;
       x += cvx * dt;
       y += cvy * dt;
-      if (x < 0) { x = 0; cvx = -cvx * 0.72; }
-      if (x > width - size) { x = Math.max(0, width - size); cvx = -cvx * 0.72; }
-      if (y < 0) { y = 0; cvy = -cvy * 0.72; }
-      if (y > height - petHeight) {
-        // 落地冲击：按落速给挤压深度（原版 landingSquash——砸得越狠蹲得越扁；
-        // 软着陆 depth≈1 无可见挤压，landingSquash 内部已按速度归一）。
-        const impact = Math.abs(cvy);
-        y = Math.max(0, height - petHeight);
-        cvy = -cvy * 0.72;
-        cvx *= 0.9;
-        if (stageEl) squash.start(stageEl, landingSquash(impact));
+      // 原版 resolveContact：法向低速就贴住归零，高速才按恢复系数反弹；
+      // 切向只按摩擦衰减、不改方向。这样重力持续压向同一面时不会每帧弹回
+      // （贴边抖动 / 怎么都贴不到边），同时保留高速甩出去撞墙的碰撞反馈。
+      if (x < 0) {
+        x = 0;
+        if (Math.abs(cvx) < FLING_REST_NORMAL) cvx = 0; else cvx = -cvx * FLING_RESTITUTION;
+        cvy *= Math.max(0, 1 - FLING_FRICTION * dt);
+        edges.push("left");
+      } else if (x > maxX) {
+        x = maxX;
+        if (Math.abs(cvx) < FLING_REST_NORMAL) cvx = 0; else cvx = -cvx * FLING_RESTITUTION;
+        cvy *= Math.max(0, 1 - FLING_FRICTION * dt);
+        edges.push("right");
+      }
+      if (y < 0) {
+        y = 0;
+        // 扣掉本帧重力增量再判：贴顶时那点积压不该触发反弹（否则永远贴不住）。
+        const approach = Math.abs(cvy) - FLING_GRAVITY * dt;
+        if (approach < FLING_REST_NORMAL) cvy = 0; else cvy = -cvy * FLING_RESTITUTION;
+        cvx *= Math.max(0, 1 - FLING_FRICTION * dt);
+        edges.push("top");
+      } else if (y > maxY) {
+        landingImpact = Math.abs(cvy) - FLING_GRAVITY * dt; // 触底前的真实冲击速度
+        y = maxY;
+        if (landingImpact < FLING_REST_NORMAL) cvy = 0; else cvy = -cvy * FLING_RESTITUTION;
+        cvx *= Math.max(0, 1 - FLING_FRICTION * dt);
+        edges.push("bottom");
+        // 落地挤压只在从空中撞地的那帧触发（impact 足够大才可见），贴地滑行不重发。
+        if (landingImpact > FLING_REST_NORMAL && stageEl) {
+          squash.start(stageEl, landingSquash(landingImpact));
+        }
       }
       applyPos({ x, y });
       velocityRef.current = { vx: cvx, vy: cvy };
-      const resting = y >= height - petHeight - 1 && Math.abs(cvy) < 90 && Math.abs(cvx) < 45;
+      // 原版 isRestingOnContacts：碰到面且法向≈0、切向低速才落定。
+      // 比旧的「y 贴底 + 双速度阈值」更严，贴右/下边缘松手会真正停在边缘。
+      const resting = edges.length > 0 && edges.every((edge) => {
+        if (edge === "left" || edge === "right") {
+          return Math.abs(cvx) < 1 && Math.abs(cvy) < FLING_REST_TANGENT;
+        }
+        return Math.abs(cvy) < 1 && Math.abs(cvx) < FLING_REST_TANGENT;
+      });
       if (resting) {
         cancelFling();
         savePosition(x, y);
@@ -980,7 +1031,7 @@ export default function PetView({ variant = "window", externalSettings }: {
       }
       flingRef.current = requestAnimationFrame(step);
     };
-    velocityRef.current = { vx, vy };
+    velocityRef.current = { vx: ivx, vy: ivy };
     lastFrameRef.current = performance.now();
     flingRef.current = requestAnimationFrame(step);
   };

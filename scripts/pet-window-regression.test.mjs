@@ -113,6 +113,29 @@ assert(
   finishDragBlock.includes("if (velocity)") && finishDragBlock.includes("startFling(velocity.x, velocity.y)"),
   "原生拖动收尾须把上报速度接回 startFling——否则独立窗松手粘鼠标、无撞边界反馈",
 );
+// 贴边松手不能被反弹弹离：抵着边缘/墙角松手时，朝墙的速度分量必须在 startFling 入口归零，
+// 否则一点速度走碰撞反弹就把宠物从边缘弹开，表现为「笔记本尺寸下贴不到右边和下边」。
+{
+  const flingAt = petView.indexOf("const startFling = (vx: number, vy: number)");
+  const flingBlock = flingAt >= 0 ? petView.slice(flingAt, petView.indexOf("const stopNativeDragPoll", flingAt)) : "";
+  assert(
+    flingBlock.includes("if (at.x >= maxX - 1 && ivx > 0) ivx = 0") && flingBlock.includes("if (at.y >= maxY - 1 && ivy > 0) ivy = 0"),
+    "贴右/下边缘松手须把朝墙速度归零，宠物才能贴边停住而不是被弹离",
+  );
+  assert(
+    flingBlock.includes("if (Math.abs(cvx) < FLING_REST_NORMAL) cvx = 0")
+      && flingBlock.includes("if (landingImpact < FLING_REST_NORMAL) cvy = 0"),
+    "撞墙/落地法向速度低于阈值须归零贴住（原版 resolveContact），不能每帧按恢复系数反弹导致贴边抖动",
+  );
+  assert(
+    flingBlock.includes("edges.every(") && flingBlock.includes("FLING_REST_TANGENT"),
+    "甩抛落定须按接触面法向/切向判静止（原版 isRestingOnContacts），不能只看 y 贴底",
+  );
+  assert(
+    flingBlock.includes("landingImpact = Math.abs(cvy) - FLING_GRAVITY * dt"),
+    "落地冲击速度须扣掉本帧重力增量，否则单步积分下贴地每帧都被误判成高速反弹",
+  );
+}
 assert(
   (petView.match(/finishNativeDrag\(position, velocity\)/g) || []).length >= 3,
   "所有释放查询点（pointerup/pointercancel/轮询）都要把速度传给收尾",

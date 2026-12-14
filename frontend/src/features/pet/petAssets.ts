@@ -102,6 +102,79 @@ export const PET_CHAR_TOP = +((CHAR_BOX.y0 - CROP_Y0) / CROP_W).toFixed(4);
 /** 气泡底边（相对体型）。 */
 export const PET_BUBBLE_BOTTOM = +(PET_HEIGHT_RATIO - PET_CHAR_TOP - 0.02).toFixed(4);
 
+// ── 窗口盒几何（原版「大窗 + 四边余量 + 本体偏移」模型）────────────
+// 原版窗口 = 本体盒 + 四周透明余量（WINDOW_MARGIN_RATIO×体型，上边还要容气泡），
+// 角色在本体盒里居中，菜单/飞出面板 clamp 进「窗口 ∩ 工作区」。窗口尺寸恒定，
+// 右键/游戏都不再改尺寸——这就是原版「右键桌宠窗口不变大」的根因。
+// 命中判定改由主进程按「本体命中盒在窗口内的占比」现场算（不传绝对像素，见 lib.rs）。
+/** 左右下余量 = 体型 × 该比例（对齐原版 WINDOW_MARGIN_RATIO = 0.5）。 */
+const WINDOW_MARGIN_RATIO = 0.5;
+/** 菜单两级飞出所需的最小窗口盒。余量按它补足，保证菜单 clamp 得下、不被 OS 裁。 */
+export const MENU_CAP = { w: 560, h: 400 } as const;
+/** 头顶气泡所需最小上余量（逻辑像素），够放一行气泡不被窗口上沿切掉。 */
+const BUBBLE_TOP_MIN = 72;
+
+export type PetWindowBox = {
+  /** 窗口宽高（逻辑像素）。 */
+  w: number;
+  h: number;
+  /** 本体盒宽高 = 旧模型的「窗口尺寸」，角色绘制尺寸不变。 */
+  bodyW: number;
+  bodyH: number;
+  /** 本体盒左上角在窗口内的偏移（本体居中；上边按气泡多留）。 */
+  offsetX: number;
+  offsetY: number;
+};
+
+/**
+ * 由体型算恒定窗口盒。余量取 max(0.5×体型, 菜单所需)，上边再照顾气泡。
+ * 角色在本体盒里、本体在本体盒位置上居中；本体屏幕位置 = 窗口位置 + offset。
+ * 体型变化、召唤、和解、命中上报都走这一个函数，不再各写各的。
+ */
+export function petWindowBox(size: number): PetWindowBox {
+  const bodyW = size;
+  const bodyH = Math.round(size * PET_HEIGHT_RATIO);
+  const margin = Math.round(size * WINDOW_MARGIN_RATIO);
+  const padX = Math.max(margin, Math.ceil((MENU_CAP.w - bodyW) / 2));
+  const padTop = Math.max(margin, BUBBLE_TOP_MIN);
+  const padBottom = Math.max(margin, MENU_CAP.h - bodyH - padTop);
+  return {
+    w: bodyW + padX * 2,
+    h: bodyH + padTop + padBottom,
+    bodyW,
+    bodyH,
+    offsetX: padX,
+    offsetY: padTop,
+  };
+}
+
+/**
+ * 本体屏幕位置（存档 x/y、拖拽/甩抛、活动边界全都用它）→ 窗口左上角。
+ * 存档位置语义不变：仍是角色盒左上角在屏幕的位置，老存档跨模型升级也对得上。
+ */
+export function bodyToWindowPos(pos: { x: number; y: number }, size: number): { x: number; y: number } {
+  const box = petWindowBox(size);
+  return { x: pos.x - box.offsetX, y: pos.y - box.offsetY };
+}
+
+/** 窗口左上角（原生拖拽/读窗返回）→ 本体屏幕位置。与 bodyToWindowPos 互逆。 */
+export function windowToBodyPos(pos: { x: number; y: number }, size: number): { x: number; y: number } {
+  const box = petWindowBox(size);
+  return { x: pos.x + box.offsetX, y: pos.y + box.offsetY };
+}
+
+/** 本体命中盒在窗口内的占比（四边 0..1），上报给主进程钩子算物理命中区。
+ *  头顶从角色头线（PET_CHAR_TOP×体型）起，左右是本体盒，底到本体盒下沿。 */
+export function petHitFractions(size: number): { left: number; top: number; right: number; bottom: number } {
+  const box = petWindowBox(size);
+  return {
+    left: box.offsetX / box.w,
+    top: (box.offsetY + PET_CHAR_TOP * size) / box.h,
+    right: (box.offsetX + box.bodyW) / box.w,
+    bottom: (box.offsetY + box.bodyH) / box.h,
+  };
+}
+
 /** 动作名 → 菜单显示名（动作点播子菜单用）：素材键是拼音串，直接摆出来没法读。 */
 export const PET_ANIM_LABELS: Readonly<Record<string, string>> = {
   "daiji-huxi-xiuxian": "待机呼吸-休息",

@@ -1257,6 +1257,12 @@ async fn pet_window_start_dragging(
     if let Ok(mut point) = PET_DRAG_RELEASE_POINT.lock() {
         *point = None;
     }
+    if let Ok(mut samples) = PET_DRAG_SAMPLES.lock() {
+        samples.clear();
+    }
+    if let Ok(mut vel) = PET_DRAG_RELEASE_VEL.lock() {
+        *vel = (0.0, 0.0);
+    }
     let window = match app.get_webview_window("pet") {
         Some(window) => window,
         None => {
@@ -1311,6 +1317,17 @@ fn spawn_pet_drag_cursor_thread(app: tauri::AppHandle, epoch: u64) {
             let mut cursor = PetPoint { x: 0, y: 0 };
             if unsafe { GetCursorPos(&mut cursor) } == 0 {
                 return;
+            }
+            // 采样光标（含时间戳、保留约 120ms 窗口）：释放时据此算甩抛初速度。
+            // 即使位置没变也记，保证「拖到一半停住再松手」的末段是静止的、不误判成高速。
+            let now = std::time::Instant::now();
+            if let Ok(mut samples) = PET_DRAG_SAMPLES.lock() {
+                samples.push((now, cursor.x, cursor.y));
+                let cutoff = now - std::time::Duration::from_millis(120);
+                samples.retain(|(t, _, _)| *t >= cutoff);
+                if let Ok(mut vel) = PET_DRAG_RELEASE_VEL.lock() {
+                    *vel = pet_drag_velocity_from(&samples);
+                }
             }
             // 左键已抬起但钩子没记到（释放早于拖动激活、钩子被系统摘除）：
             // 自己补记释放点并置位释放信号，拖动才不会永久挂着不收尾。
@@ -1388,6 +1405,13 @@ fn pet_monitor_at_cursor(
 /// 「光标 - 按下偏移」的目标位置钳进显示器整屏范围（物理像素）：允许贴
 /// 任务栏覆盖的边缘，不允许出屏。物理坐标绕开工作区钳制——桌宠能贴边
 /// 停在任务栏上方之外靠的就是它。
+///
+/// 原版大窗模型下窗口比本体大、本体还带偏移（窗口左上角 = 本体位置 − 偏移），
+/// 若仍按「窗口矩形」钳进屏幕，本体就被困在窗口余量之间拖不到边缘。改为按
+/// **本体命中盒**钳制：命中盒四边占比（前端上报）× 窗口物理矩形 = 命中盒在
+/// 屏幕上的位置；窗口的透明余量可以挂出屏幕，只要本体命中盒留在整屏内
+/// （对齐 dsh-pet 的 reachInset「身体可达、余量可挂屏外」）。命中盒左右占比
+/// 正是本体盒左右，纵向略收头顶留白，前端 finishNativeDrag 按本体盒再钳一次兜底。
 fn pet_clamped_drag_target(
     monitor: &tauri::Monitor,
     window_size: tauri::PhysicalSize<u32>,
@@ -1397,31 +1421,51 @@ fn pet_clamped_drag_target(
 ) -> tauri::PhysicalPosition<i32> {
     let bounds = monitor.position();
     let bounds_size = monitor.size();
+    let w = window_size.width.max(1) as f64;
+    let h = window_size.height.max(1) as f64;
+    let (lf, tf, rf, bf) = PET_HIT_BOX.lock().map(|g| *g).unwrap_or((0.0, 0.15, 1.0, 1.0));
+    // 命中盒相对窗口左上角的物理偏移（缩放同源于 GetWindowRect，无需 DPI 换算）。
+    let hit_l = (lf * w).round() as i32;
+    let hit_t = (tf * h).round() as i32;
+    let hit_r = (rf * w).round() as i32;
+    let hit_b = (bf * h).round() as i32;
+    // 窗口可挂出屏幕：左缘最小 = 屏左 − 命中盒左偏移，右缘最大 = 屏右 − 命中盒右偏移。
+    let min_x = bounds.x.saturating_sub(hit_l);
     let max_x = bounds
         .x
-        .saturating_add(bounds_size.width.saturating_sub(window_size.width) as i32);
+        .saturating_add(bounds_size.width as i32)
+        .saturating_sub(hit_r);
+    let min_y = bounds.y.saturating_sub(hit_t);
     let max_y = bounds
         .y
-        .saturating_add(bounds_size.height.saturating_sub(window_size.height) as i32);
+        .saturating_add(bounds_size.height as i32)
+        .saturating_sub(hit_b);
+    // 命中盒比屏还大的极端情况：max < min，退回只保证左/上缘可见。
+    let max_x = max_x.max(min_x);
+    let max_y = max_y.max(min_y);
     tauri::PhysicalPosition::new(
-        cursor_x.saturating_sub(origin.offset_x).clamp(bounds.x, max_x),
-        cursor_y.saturating_sub(origin.offset_y).clamp(bounds.y, max_y),
+        cursor_x.saturating_sub(origin.offset_x).clamp(min_x, max_x),
+        cursor_y.saturating_sub(origin.offset_y).clamp(min_y, max_y),
     )
 }
 
-/// 左键释放的最终定位：按释放时全局光标和按下偏移算「光标 - 偏移」，
-/// 钳进整屏后用物理坐标落位。释放点通常由全局鼠标钩子记录（覆盖 WebView
-/// 收不到 pointerup 的情况），拖动线程的 GetAsyncKeyState 兜底也会补记。
+/// 左键释放的最终定位 + 甩抛初速度：按释放时全局光标和按下偏移算「光标 - 偏移」，
+/// 钳进整屏后用物理坐标落位；同时把拖动线程采到的速度换算成逻辑 px/s 上报，
+/// 供前端接回 startFling（原生拖动期间 WebView 收不到 pointermove，前端自己算不出速度）。
+/// 释放点通常由全局鼠标钩子记录（覆盖 WebView 收不到 pointerup 的情况），拖动线程的
+/// GetAsyncKeyState 兜底也会补记。
 #[tauri::command]
 async fn pet_window_drag_released(
     app: tauri::AppHandle,
-) -> Result<(bool, Option<(f64, f64)>), String> {
+) -> Result<(bool, Option<(f64, f64)>, (f64, f64)), String> {
     if !PET_DRAG_RELEASED.swap(false, std::sync::atomic::Ordering::SeqCst) {
-        return Ok((false, None));
+        return Ok((false, None, (0.0, 0.0)));
     }
     let point = PET_DRAG_RELEASE_POINT.lock().ok().and_then(|mut value| value.take());
     let origin = PET_DRAG_ORIGIN.lock().ok().and_then(|mut value| value.take());
+    let (vel_phys_x, vel_phys_y) = PET_DRAG_RELEASE_VEL.lock().map(|g| *g).unwrap_or((0.0, 0.0));
     let mut logical_position = None;
+    let mut logical_velocity = (0.0, 0.0);
     if let (Some((cursor_x, cursor_y)), Some(origin), Some(window)) = (
         point,
         origin,
@@ -1432,13 +1476,15 @@ async fn pet_window_drag_released(
             let target = pet_clamped_drag_target(&monitor, window_size, cursor_x, cursor_y, origin);
             let scale = monitor.scale_factor().max(1.0);
             logical_position = Some((target.x as f64 / scale, target.y as f64 / scale));
+            // 物理 px/s → 逻辑 px/s，与前端 startFling 的速度单位（screenX 逻辑像素）一致。
+            logical_velocity = (vel_phys_x / scale, vel_phys_y / scale);
             // PhysicalPosition 绕过工作区限制，允许桌宠贴到任务栏覆盖的屏幕边缘。
             if let Err(error) = window.set_position(tauri::Position::Physical(target)) {
                 eprintln!("[pet] 桌宠释放定位失败，将由前端按整屏边界收尾：{error}");
             }
         }
     }
-    Ok((true, logical_position))
+    Ok((true, logical_position, logical_velocity))
 }
 
 #[tauri::command]
@@ -1515,8 +1561,9 @@ struct PetPoint {
     y: i32,
 }
 
-/// 角色头顶占窗口宽的比例（命中区 = 窗口内、该比例以下）。由前端按形象几何上报。
-static PET_HIT_TOP: Mutex<f64> = Mutex::new(0.0);
+/// 本体命中盒在窗口内的四边占比（0..1）。原版大窗模型下窗口比角色大、角色还带
+/// 偏移，钩子按完整盒判定；占比无量纲，× 窗口物理矩形现场算，跨进程不传绝对像素。
+static PET_HIT_BOX: Mutex<(f64, f64, f64, f64)> = Mutex::new((0.0, 0.15, 1.0, 1.0));
 /// 拖拽中 = true：钩子不介入，窗口保持可交互（否则指针拖出包围盒的一瞬窗口会失焦断拖）。
 static PET_HIT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 钩子回调算出的期望穿透态：0 = 可交互，1 = 穿透。回调里只写这个原子量——
@@ -1539,6 +1586,26 @@ static PET_MOVE_LOCK: Mutex<()> = Mutex::new(());
 static PET_DRAG_ORIGIN: Mutex<Option<PetDragOrigin>> = Mutex::new(None);
 /// 全局鼠标钩子捕获的左键释放点（物理屏幕坐标）。
 static PET_DRAG_RELEASE_POINT: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+/// 拖动跟随线程采样的最近几帧「光标位置 + 时刻」：释放时据此算甩抛初速度。
+/// 原生拖动期间窗口由外壳逐帧直移，WebView 收不到 pointermove，前端无法自己
+/// 累积速度——只能由这里采样、随释放一并上报（物理像素/秒，前端按 scale 换 DIP）。
+static PET_DRAG_SAMPLES: Mutex<Vec<(std::time::Instant, i32, i32)>> = Mutex::new(Vec::new());
+/// 释放速度缓存（物理像素/秒），在 PET_DRAG_RELEASED 置位前写好，随释放命令取走。
+static PET_DRAG_RELEASE_VEL: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
+
+/// 由最近采样算释放速度（物理 px/s）：取时间窗内首尾两点做差，避免最后一帧
+/// 抖动主导（单帧 4ms 的位移噪声会放大成很大的速度）。样本按时刻升序。
+fn pet_drag_velocity_from(samples: &[(std::time::Instant, i32, i32)]) -> (f64, f64) {
+    if samples.len() < 2 { return (0.0, 0.0); }
+    let first = samples[0];
+    let last = samples[samples.len() - 1];
+    let dt = last.0.duration_since(first.0).as_secs_f64();
+    if dt <= 0.0 || dt > 0.4 { return (0.0, 0.0); } // 时间窗异常（停住太久/时钟问题）不当甩抛
+    (
+        (last.1 - first.1) as f64 / dt,
+        (last.2 - first.2) as f64 / dt,
+    )
+}
 
 #[derive(Clone, Copy)]
 struct PetDragOrigin {
@@ -1605,11 +1672,17 @@ unsafe extern "system" fn pet_mouse_hook(ncode: i32, wparam: usize, lparam: isiz
                 let mut rect = PetRect { left: 0, top: 0, right: 0, bottom: 0 };
                 if GetWindowRect(hwnd, &mut rect) != 0 {
                     // pt 与 GetWindowRect 同坐标系（同为当前进程视角的屏幕坐标），
-                    // 直接比较，不做任何 DPI 换算。
+                    // 直接比较，不做任何 DPI 换算。命中盒四边是相对窗口物理矩形的占比：
+                    // 大窗模型下透明余量不该挡点击，只有本体矩形那块可交互。
                     let width = (rect.right - rect.left).max(1) as f64;
-                    let top = PET_HIT_TOP.lock().map(|g| *g).unwrap_or(0.0);
-                    let char_top = rect.top as f64 + top * width;
-                    let inside = px >= rect.left && px <= rect.right && (py as f64) >= char_top && py <= rect.bottom;
+                    let height = (rect.bottom - rect.top).max(1) as f64;
+                    let (lf, tf, rf, bf) = PET_HIT_BOX.lock().map(|g| *g).unwrap_or((0.0, 0.15, 1.0, 1.0));
+                    let hit_left = rect.left as f64 + lf * width;
+                    let hit_right = rect.left as f64 + rf * width;
+                    let hit_top = rect.top as f64 + tf * height;
+                    let hit_bottom = rect.top as f64 + bf * height;
+                    let inside = (px as f64) >= hit_left && (px as f64) <= hit_right
+                        && (py as f64) >= hit_top && (py as f64) <= hit_bottom;
                     let active = PET_HIT_ACTIVE.load(std::sync::atomic::Ordering::SeqCst);
                     let want = if active || inside { 0i8 } else { 1i8 };
                     let prev = PET_HOOK_LAST_WANT.swap(want, std::sync::atomic::Ordering::SeqCst);
@@ -1672,16 +1745,25 @@ fn ensure_pet_mouse_hook(app: tauri::AppHandle, hwnd: isize) {
     });
 }
 
-/// 前端上报角色头顶占比 + 是否交互中（拖拽）。命中判定在钩子里按窗口矩形现场算，
-/// 坐标系天然一致（pt 与 GetWindowRect 同源），不再跨进程传绝对像素。
+/// 前端上报本体命中盒四边占比（相对窗口矩形）+ 是否交互中（拖拽）。命中判定在
+/// 钩子里按窗口物理矩形现场算，坐标系天然一致（pt 与 GetWindowRect 同源），
+/// 跨进程不传绝对像素。占比会钳进 0..1 并强制 left<right / top<bottom。
 #[tauri::command]
 async fn pet_window_set_hit(
     app: tauri::AppHandle,
-    top_frac: f64,
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
     active: bool,
 ) -> Result<(), String> {
-    if let Ok(mut guard) = PET_HIT_TOP.lock() {
-        *guard = top_frac;
+    let l = left.clamp(0.0, 1.0);
+    let r = right.clamp(0.0, 1.0);
+    let t = top.clamp(0.0, 1.0);
+    let b = bottom.clamp(0.0, 1.0);
+    let hit_box = if l < r && t < b { (l, t, r, b) } else { (0.0, 0.15, 1.0, 1.0) };
+    if let Ok(mut guard) = PET_HIT_BOX.lock() {
+        *guard = hit_box;
     }
     PET_HIT_ACTIVE.store(active, std::sync::atomic::Ordering::SeqCst);
     // 记住桌宠窗口句柄，供钩子查窗口矩形。

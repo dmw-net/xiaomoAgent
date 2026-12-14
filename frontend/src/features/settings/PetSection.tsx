@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import ToggleSwitch from "../../components/ToggleSwitch";
 import { describePetShowFailure, hidePetWindow, isPetRuntime, movePetWindow, notifyPetSettingsChanged, resizePetWindow, showPetWindow } from "../../lib/pet-window";
 import { openExternal } from "../../lib/open-external";
-import { PET_DEFAULT_SKIN, PET_HEIGHT_RATIO, PET_SKINS } from "../pet/petAssets";
+import { bodyToWindowPos, PET_DEFAULT_SKIN, PET_HEIGHT_RATIO, PET_SKINS, petWindowBox } from "../pet/petAssets";
 import type { PetSettings } from "../../types";
 
 const skin = PET_SKINS[PET_DEFAULT_SKIN];
@@ -69,13 +69,16 @@ export default function PetSection({
   /** 桌面模式召唤外壳透明窗：优先回到上次拖到的位置，没存过就右下角。 */
   const summonDesktopWindow = async (): Promise<string | null> => {
     const saved = pet?.x !== undefined && pet?.y !== undefined ? { x: pet.x, y: pet.y } : null;
-    const pos = saved ?? defaultPosition(size, false);
+    // 存档/默认位都是本体屏幕位置；窗口原点要退掉余量偏移，尺寸走恒定窗口盒。
+    const bodyPos = saved ?? defaultPosition(size, false);
+    const box = petWindowBox(size);
+    const win = bodyToWindowPos(bodyPos, size);
     const shown = await showPetWindow({
       url: location.origin + "/#/pet",
-      x: pos.x,
-      y: pos.y,
-      width: size,
-      height: Math.round(size * PET_HEIGHT_RATIO),
+      x: win.x,
+      y: win.y,
+      width: box.w,
+      height: box.h,
       alwaysOnTop,
     });
     return shown.ok ? null : describePetShowFailure(shown.error);
@@ -100,7 +103,10 @@ export default function PetSection({
 
   const commitSize = async (): Promise<void> => {
     const ok = await save({ size });
-    if (ok) await resizePetWindow(size, Math.round(size * PET_HEIGHT_RATIO));
+    if (ok) {
+      const box = petWindowBox(size);
+      await resizePetWindow(box.w, box.h);
+    }
   };
 
   const showNow = async (): Promise<void> => {

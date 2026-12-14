@@ -4,7 +4,7 @@ import { useExitVisible } from "../../hooks/useExitVisible";
 import { chatApi, settingsApi } from "../../api";
 import type { PetSettings } from "../../types";
 import { getPetWindowMoveGeneration, getPetWindowPosition, hidePetWindow, isPetRuntime, movePetWindow, openAssistantInMainWindow, resizePetWindow, setPetAlwaysOnTop, setPetHit, showMainWindow, startPetDragging, takePetDragRelease } from "../../lib/pet-window";
-import { PET_BUBBLE_BOTTOM, PET_CHAR_TOP, PET_DEFAULT_SKIN, PET_HEIGHT_RATIO, PET_VIDEO_STYLE, animLabel, animUrl, pick, skinOf } from "./petAssets";
+import { bodyToWindowPos, PET_BUBBLE_BOTTOM, PET_CHAR_TOP, PET_DEFAULT_SKIN, PET_HEIGHT_RATIO, PET_VIDEO_STYLE, animLabel, animUrl, pick, petHitFractions, petWindowBox, skinOf, windowToBodyPos } from "./petAssets";
 import { createSquashDriver, landingSquash } from "./motion";
 import { emitPetSettingsChanged } from "./petEvents";
 import { startPetLink } from "./petLink";
@@ -63,28 +63,26 @@ const ANIM_CATS: ReadonlyArray<{ label: string; pool: readonly string[] }> = [
   { label: "吃饭", pool: skin.eat },
 ];
 
-/** 右键菜单展开所需的最小窗口盒（逻辑像素）。主菜单约 160 宽、飞出子面板 184 宽，
- *  再加两侧留白；高按 9 个 38px 菜单项 + padding。数值只用于「扩窗是否够放」，
- *  飞出面板的实际落点仍由 DOM 实测决定（见下方 flyout 定位 effect）。 */
-const MENU_BOX = { w: 560, h: 400 };
+/** 飞出子面板的估算尺寸，仅用于定位时钳制窗口边界；实际高度由 DOM 实测再收口。 */
 const FLYOUT_W = 184;
 const FLYOUT_H = 280;
 
 /**
- * 菜单展开时的窗口尺寸与左上角。Tauri 的 set_size 保持左上角、只向右下扩；
- * 桌宠被钳到整屏边缘时，右下空间不够，菜单就会伸出屏幕被 OS 裁掉。
- * 这里把窗口往左上挪进屏幕，调用方给 .pet-root 反向 translate 补偿——
- * 宠物视觉位置不动，菜单却完整落在屏幕内（dsh-pet 的「窗口零移动」体验）。
+ * 独立窗「窗口 ∩ 屏幕」的可见区（窗口局部坐标）。原版大窗模型下本体锚在余量
+ * 中心、能贴屏幕边缘，窗口左上角反而可能跑到屏幕外（透明余区无所谓）；菜单/
+ * 飞出面板 portal 到 body 用窗口局部坐标，若只 clamp 进窗口视口，贴边时会飞到
+ * 屏幕外被 OS 裁——这里给出真正可见的矩形（对齐 dsh-pet 的 visibleClampRect）。
  */
-function menuWindowBox(pos: { x: number; y: number }, size: number, screen: Bounds): { x: number; y: number; w: number; h: number } {
-  const baseH = Math.round(size * PET_HEIGHT_RATIO);
-  const w = Math.max(size, MENU_BOX.w);
-  const h = Math.max(baseH, MENU_BOX.h);
+function windowVisibleRect(bodyPos: { x: number; y: number }, size: number): { x0: number; y0: number; x1: number; y1: number } {
+  const box = petWindowBox(size);
+  const win = bodyToWindowPos(bodyPos, size);
+  const sw = window.screen?.width || window.innerWidth;
+  const sh = window.screen?.height || window.innerHeight;
   return {
-    w,
-    h,
-    x: Math.min(pos.x, Math.max(0, screen.width - w)),
-    y: Math.min(pos.y, Math.max(0, screen.height - h)),
+    x0: Math.max(0, -win.x),
+    y0: Math.max(0, -win.y),
+    x1: Math.min(box.w, sw - win.x),
+    y1: Math.min(box.h, sh - win.y),
   };
 }
 
@@ -150,10 +148,6 @@ export default function PetView({ variant = "window", externalSettings }: {
    * 不再写死窗口中心（贴右边缘时菜单会「跳到中间」）。null = 量测前用宠物锚点兜底。
    */
   const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null);
-  /** 菜单开着时窗口临时扩/挪，给 .pet-root 的反向平移补偿（宠物视觉位置不动）。 */
-  const [menuOffset, setMenuOffset] = useState({ x: 0, y: 0 });
-  /** 菜单打开前的窗口左上角；关菜单时据此还原（扩窗/挪窗都是临时态）。 */
-  const menuBackRef = useRef<{ x: number; y: number } | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const animBtnRef = useRef<HTMLButtonElement | null>(null);
   /** 一级分类面板 / 二级动画面板的 DOM，供定位与 hover 收起链使用。 */
@@ -222,11 +216,20 @@ export default function PetView({ variant = "window", externalSettings }: {
   /** 活动边界：独立窗口按屏幕（窗口位置是屏幕坐标），内嵌按主窗口视口。 */
   const petBounds = useCallback((): Bounds => (inline ? viewportSize() : screenSize()), [inline]);
 
-  /** 位置唯一出口：独立窗口形态移动 OS 窗口；内嵌形态只更新状态（渲染走 transform）。 */
+  /** 位置唯一出口：next 是「本体屏幕位置」（存档 x/y 同语义）。独立窗形态把它换算成
+   *  窗口左上角再移动 OS 窗口；内嵌形态只更新状态（渲染走 transform）。 */
   const applyPos = useCallback((next: { x: number; y: number }): void => {
     posRef.current = next;
     setPos(next);
-    if (!inline) void movePetWindow(next.x, next.y, getPetWindowMoveGeneration());
+    if (!inline) {
+      const size = settingsRef.current?.size ?? 180;
+      // 吃白饭游戏场里宠物在窗口内自由走动，游戏坐标 = 窗口局部坐标（= screen pos，
+      // 游戏期窗口原点即本体原点），此时不加余量偏移，沿用游戏既有坐标系。
+      const win = gameActiveRef.current
+        ? next
+        : bodyToWindowPos(next, size);
+      void movePetWindow(win.x, win.y, getPetWindowMoveGeneration());
+    }
   }, [inline]);
 
   /** 只同步页面状态；原生释放已经由 Rust 完成唯一一次窗口定位，不能再发逻辑坐标移动。 */
@@ -318,7 +321,9 @@ export default function PetView({ variant = "window", externalSettings }: {
    *  内嵌形态靠 pointer-events 分层（pet-hit）解决遮挡，没有外壳钩子，上报跳过。 */
   const pushHitRect = useCallback((active: boolean): void => {
     if (inline) return;
-    setPetHit(PET_CHAR_TOP, active);
+    const size = settingsRef.current?.size;
+    if (!size) return;
+    setPetHit(petHitFractions(size), active);
   }, [inline]);
 
   /**
@@ -345,11 +350,11 @@ export default function PetView({ variant = "window", externalSettings }: {
         void hidePetWindow();
         return;
       }
-      const petHeight = Math.round(pet.size * PET_HEIGHT_RATIO);
+      const box = petWindowBox(pet.size);
       // 页面体型与窗口尺寸出自同一份快照；尺寸没差就不发 set_size——同尺寸的
       // set_size 同样会触发一次 resize 事件，放开就是 250ms 一次的拉库打转。
-      if (window.innerWidth !== pet.size || window.innerHeight !== petHeight) {
-        void resizePetWindow(pet.size, petHeight);
+      if (window.innerWidth !== box.w || window.innerHeight !== box.h) {
+        void resizePetWindow(box.w, box.h);
       }
       settingsRef.current = pet;
       setSettings(pet);
@@ -371,12 +376,12 @@ export default function PetView({ variant = "window", externalSettings }: {
       setSettings(pet);
       settingsRef.current = pet;
       document.body.dataset.pet = "1";
-      const petHeight = Math.round(pet.size * PET_HEIGHT_RATIO);
+      const box = petWindowBox(pet.size);
       // 旧安装壳的 Rust 端没有「+1 再回目标值」的强制重合成（同值 set_size 是
       // no-op，逼不出 WM_SIZE），启动偶发错位帧页面侧感知不到也无法自愈——
       // 页面就绪后自己先 +1 再回目标值兜住旧壳；新壳重复一次无害（仅启动两发）。
-      void resizePetWindow(pet.size + 1, petHeight + 1)
-        .then(() => resizePetWindow(pet.size, petHeight));
+      void resizePetWindow(box.w + 1, box.h + 1)
+        .then(() => resizePetWindow(box.w, box.h));
       void setPetAlwaysOnTop(pet.alwaysOnTop);
       const start = typeof pet.x === "number" && typeof pet.y === "number"
         ? { x: pet.x, y: pet.y }
@@ -617,8 +622,10 @@ export default function PetView({ variant = "window", externalSettings }: {
         );
         posRef.current = clamped;
         setPos(clamped);
-        void resizePetWindow(pet.size, Math.round(pet.size * PET_HEIGHT_RATIO));
-        void movePetWindow(clamped.x, clamped.y, getPetWindowMoveGeneration());
+        const box = petWindowBox(pet.size);
+        void resizePetWindow(box.w, box.h);
+        const win = bodyToWindowPos(clamped, pet.size);
+        void movePetWindow(win.x, win.y, getPetWindowMoveGeneration());
       }
       pushHitRect(false);
     }
@@ -645,8 +652,10 @@ export default function PetView({ variant = "window", externalSettings }: {
         if (!inline) {
           const pet = settingsRef.current;
           if (pet) {
-            void resizePetWindow(pet.size, Math.round(pet.size * PET_HEIGHT_RATIO));
-            void movePetWindow(posRef.current.x, posRef.current.y, getPetWindowMoveGeneration());
+            const box = petWindowBox(pet.size);
+            void resizePetWindow(box.w, box.h);
+            const win = bodyToWindowPos(posRef.current, pet.size);
+            void movePetWindow(win.x, win.y, getPetWindowMoveGeneration());
           }
           pushHitRect(false);
         }
@@ -675,11 +684,11 @@ export default function PetView({ variant = "window", externalSettings }: {
 
   /**
    * 主菜单落点（dsh-pet pickPanelPosition 同款）：贴宠物右侧展开，右侧放不下翻到左侧，
-   * 再钳进容器。菜单 DOM 在 .pet-menu-backdrop（inset:0）里，内联 left/top 是容器局部坐标：
-   * - 独立窗：.pet-root 带 translate(menuOffset) 把宠物视觉固定在原位，宠物在窗口局部
-   *   坐标就是 (menuOffset.x, menuOffset.y)——从它算锚点，菜单才不会写死窗口中心「跳到中间」。
+   * 再钳进容器。菜单 DOM 在 .pet-menu-backdrop（inset:0）里，内联 left/top 是窗口局部坐标：
+   * - 独立窗：原版大窗模型下宠物恒定锚在窗口内 (offsetX, offsetY)（余量中心），不再有
+   *   菜单期反向平移；窗口尺寸恒 ≥ MENU_CAP，菜单天然 clamp 得下。
    * - 内嵌：菜单 portal 到 body，容器就是视口，宠物锚点 = pos。
-   * 量测真实 rect（项数/字体变化不写死尺寸），两方向都钳；退场期间不重算（宠物可能已被复原）。
+   * 量测真实 rect（项数/字体变化不写死尺寸），两方向都钳；退场期间不重算。
    */
   useLayoutEffect(() => {
     if (!menuOpen || menuExit.closing || !settings) return;
@@ -689,22 +698,26 @@ export default function PetView({ variant = "window", externalSettings }: {
     const pad = 8;
     const gap = 6;
     const petW = settings.size;
-    const petH = Math.round(settings.size * PET_HEIGHT_RATIO);
-    const petLeft = inline ? pos.x : menuOffset.x;
-    const petTop = inline ? pos.y : menuOffset.y;
-    const cw = inline ? window.innerWidth : Math.max(petW + rect.width + gap + pad * 2, MENU_BOX.w);
-    const ch = inline ? window.innerHeight : Math.max(petH, rect.height + pad * 2);
-    const clamp = (v: number, span: number, size: number): number =>
-      Math.max(pad, Math.min(v, Math.max(pad, span - size - pad)));
+    const box = petWindowBox(settings.size);
+    // 独立窗按「窗口 ∩ 屏幕」可见区 clamp（贴边时窗口左上角在屏外，菜单不能被裁）；
+    // 内嵌按整个视口。可见区在窗口局部坐标，与菜单内联 left/top 同空间。
+    const vis = inline
+      ? { x0: 0, y0: 0, x1: window.innerWidth, y1: window.innerHeight }
+      : windowVisibleRect(pos, settings.size);
+    // 独立窗：宠物在窗口局部的固定锚点；内嵌：视口坐标就是 pos。
+    const petLeft = inline ? pos.x : box.offsetX;
+    const petTop = inline ? pos.y : box.offsetY;
+    const clamp = (v: number, lo: number, hi: number, size: number): number =>
+      Math.max(lo + pad, Math.min(v, Math.max(lo + pad, hi - size - pad)));
     let left = petLeft + petW + gap;
-    if (left + rect.width > cw - pad) {
+    if (left + rect.width > vis.x1 - pad) {
       const flipped = petLeft - rect.width - gap;
-      left = flipped >= pad ? flipped : clamp(left, cw, rect.width);
+      left = flipped >= vis.x0 + pad ? flipped : clamp(left, vis.x0, vis.x1, rect.width);
     }
-    const top = clamp(petTop, ch, rect.height);
+    const top = clamp(petTop, vis.y0, vis.y1, rect.height);
     setMenuPos((prev) =>
       prev && Math.abs(prev.left - left) < 0.5 && Math.abs(prev.top - top) < 0.5 ? prev : { left, top });
-  }, [inline, menuOpen, menuExit.closing, pos.x, pos.y, menuOffset.x, menuOffset.y, settings]);
+  }, [inline, menuOpen, menuExit.closing, pos.x, pos.y, settings]);
 
   /**
    * 两级飞出面板定位（dsh-pet 式）：子面板以**父面板**为基准往右摆，右侧放不下翻到左侧，
@@ -725,13 +738,15 @@ export default function PetView({ variant = "window", externalSettings }: {
       if (!menu || !btn) { setFlyoutPos(null); return; }
       const m = menu.getBoundingClientRect();
       const b = btn.getBoundingClientRect();
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
-      const vwClamp = (left: number): number => Math.max(8, Math.min(left, vw - 8 - FLYOUT_W));
+      const pet = settingsRef.current;
+      const vis = !inline && pet
+        ? windowVisibleRect(posRef.current, pet.size)
+        : { x0: 0, y0: 0, x1: window.innerWidth, y1: window.innerHeight };
+      const vwClamp = (left: number): number => Math.max(vis.x0 + 8, Math.min(left, vis.x1 - 8 - FLYOUT_W));
       // 一级：贴主菜单右侧，放不下翻到左侧。
       let left = m.right + 4;
-      if (left + FLYOUT_W > vw - 8) left = m.left - 4 - FLYOUT_W;
-      const top = Math.max(8, Math.min(b.top, vh - 8 - FLYOUT_H));
+      if (left + FLYOUT_W > vis.x1 - 8) left = m.left - 4 - FLYOUT_W;
+      const top = Math.max(vis.y0 + 8, Math.min(b.top, vis.y1 - 8 - FLYOUT_H));
       setFlyoutPos({ left: vwClamp(left), top });
     }, 30);
     return () => window.clearTimeout(timer);
@@ -746,12 +761,14 @@ export default function PetView({ variant = "window", externalSettings }: {
       if (!parent || !item) { setAnimFlyoutPos(null); return; }
       const p = parent.getBoundingClientRect();
       const it = item.getBoundingClientRect();
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
-      const clampLeft = (v: number): number => Math.max(8, Math.min(v, vw - 8 - FLYOUT_W));
+      const pet = settingsRef.current;
+      const vis = !inline && pet
+        ? windowVisibleRect(posRef.current, pet.size)
+        : { x0: 0, y0: 0, x1: window.innerWidth, y1: window.innerHeight };
+      const clampLeft = (v: number): number => Math.max(vis.x0 + 8, Math.min(v, vis.x1 - 8 - FLYOUT_W));
       let left = p.right + 4;
-      if (left + FLYOUT_W > vw - 8) left = p.left - 4 - FLYOUT_W;
-      const top = Math.max(8, Math.min(it.top, vh - 8 - FLYOUT_H));
+      if (left + FLYOUT_W > vis.x1 - 8) left = p.left - 4 - FLYOUT_W;
+      const top = Math.max(vis.y0 + 8, Math.min(it.top, vis.y1 - 8 - FLYOUT_H));
       setAnimFlyoutPos({ left: clampLeft(left), top });
     }, 20);
     return () => window.clearTimeout(timer);
@@ -770,7 +787,11 @@ export default function PetView({ variant = "window", externalSettings }: {
     // 面板高度变化时（展开分类、长列表渲染、视口缩放）重新钳 top。
     const fit = (): void => {
       const h = el.getBoundingClientRect().height;
-      const fitted = Math.max(8, Math.min(flyoutPos.top, window.innerHeight - 8 - h));
+      const pet = settingsRef.current;
+      const vis = !inline && pet
+        ? windowVisibleRect(posRef.current, pet.size)
+        : { y0: 0, y1: window.innerHeight };
+      const fitted = Math.max(vis.y0 + 8, Math.min(flyoutPos.top, vis.y1 - 8 - h));
       if (Math.abs(fitted - flyoutPos.top) > 0.5) {
         setFlyoutPos((prev) => (prev ? { ...prev, top: fitted } : prev));
       }
@@ -787,7 +808,11 @@ export default function PetView({ variant = "window", externalSettings }: {
     if (!el) return;
     const fit = (): void => {
       const h = el.getBoundingClientRect().height;
-      const fitted = Math.max(8, Math.min(animFlyoutPos.top, window.innerHeight - 8 - h));
+      const pet = settingsRef.current;
+      const vis = !inline && pet
+        ? windowVisibleRect(posRef.current, pet.size)
+        : { y0: 0, y1: window.innerHeight };
+      const fitted = Math.max(vis.y0 + 8, Math.min(animFlyoutPos.top, vis.y1 - 8 - h));
       if (Math.abs(fitted - animFlyoutPos.top) > 0.5) {
         setAnimFlyoutPos((prev) => (prev ? { ...prev, top: fitted } : prev));
       }
@@ -965,8 +990,13 @@ export default function PetView({ variant = "window", externalSettings }: {
     nativeDragPollRef.current = null;
   }, []);
 
-  /** 原生拖动结束后按释放坐标收尾；旧壳没有坐标时再读取窗口位置。 */
-  const finishNativeDrag = useCallback((releasedPosition: { x: number; y: number } | null = null): void => {
+  /** 原生拖动结束：按释放坐标落位，再接回甩抛物理（内嵌形态同款撞边界/落地挤压）。
+   *  原生拖动期间窗口由外壳逐帧直移、WebView 收不到 pointermove，速度只能由 Rust
+   *  采样随释放上报；旧壳没有速度时退化为「松手即落位」，不改变老行为。 */
+  const finishNativeDrag = useCallback((
+    releasedPosition: { x: number; y: number } | null = null,
+    velocity: { x: number; y: number } | null = null,
+  ): void => {
     const d = dragRef.current;
     if (!d || !nativeDragRef.current) return;
     nativeDragRef.current = false;
@@ -977,12 +1007,19 @@ export default function PetView({ variant = "window", externalSettings }: {
     pushHitRect(false);
     const pet = settingsRef.current;
     if (!pet) return;
-    const commit = (actual: { x: number; y: number } | null): void => {
-      const point = actual ?? posRef.current;
+    const commit = (actualWindow: { x: number; y: number } | null): void => {
+      // 原生层返回的是窗口左上角；存档/边界是本体屏幕位置，先退掉余量偏移。
+      const point = actualWindow
+        ? windowToBodyPos(actualWindow, pet.size)
+        : posRef.current;
       const next = clampPosition(point.x, point.y, pet.size, screenSize());
       applyLocalPos(next);
       savePosition(next.x, next.y);
-      if (modeRef.current === "sleep") {
+      // 有速度就接回甩抛：startFling 从 posRef（刚提交的落点）起跑，自行撞墙反弹、
+      // 落地挤压并存档收尾（resting 分支含睡觉续播）。没速度（旧壳/采样失败）走原地收尾。
+      if (velocity) {
+        startFling(velocity.x, velocity.y);
+      } else if (modeRef.current === "sleep") {
         sleepStepRef.current = "loop";
         playAnim(skin.sleepLoop, true);
       } else {
@@ -994,7 +1031,7 @@ export default function PetView({ variant = "window", externalSettings }: {
     } else {
       void getPetWindowPosition().then(commit);
     }
-  }, [applyLocalPos, playAnim, pushHitRect, savePosition, settle, stopNativeDragPoll]);
+  }, [applyLocalPos, playAnim, pushHitRect, savePosition, settle, skin.sleepLoop, startFling, stopNativeDragPoll]);
 
   // Windows 的原生拖动循环可能吞掉 React pointerup；窗口级监听覆盖能送回 WebView 的情况，
   // 全局钩子轮询则覆盖系统拖动循环直接结束在窗口外的情况。
@@ -1004,8 +1041,8 @@ export default function PetView({ variant = "window", externalSettings }: {
       // pointerup 可能先于 Rust 侧全局钩子到达。此时不能直接读取窗口位置：
       // 原生拖动仍停在工作区边界，提前提交会把释放后的整屏位置弹回旧坐标。
       if (!nativeDragRef.current) return;
-      void takePetDragRelease().then(({ released, position }) => {
-        if (released) finishNativeDrag(position);
+      void takePetDragRelease().then(({ released, position, velocity }) => {
+        if (released) finishNativeDrag(position, velocity);
       });
     };
     window.addEventListener("pointerup", onPointerEnd, true);
@@ -1090,8 +1127,8 @@ export default function PetView({ variant = "window", externalSettings }: {
         }
         if (!nativeDragRef.current || nativeDragPollRef.current !== null) return;
         nativeDragPollRef.current = window.setInterval(() => {
-          void takePetDragRelease().then(({ released, position }) => {
-            if (released) finishNativeDrag(position);
+          void takePetDragRelease().then(({ released, position, velocity }) => {
+            if (released) finishNativeDrag(position, velocity);
           });
         }, 50);
       });
@@ -1116,8 +1153,8 @@ export default function PetView({ variant = "window", externalSettings }: {
   const onPointerUp = (): void => {
     if (nativeDragRef.current) {
       // 原生拖动只由全局释放信号收尾，避免与物理窗口重新定位产生竞态。
-      void takePetDragRelease().then(({ released, position }) => {
-        if (released) finishNativeDrag(position);
+      void takePetDragRelease().then(({ released, position, velocity }) => {
+        if (released) finishNativeDrag(position, velocity);
       });
       return;
     }
@@ -1150,27 +1187,15 @@ export default function PetView({ variant = "window", externalSettings }: {
     menuEverEnteredRef.current = false; // 新菜单：鼠标是否进过要重新判定
     setMenu(true);
     if (!inline) {
-      // 开菜单前停住飞行中的宠物（dsh-pet stopThrow 同款）：菜单/飞出面板是窗口内
-      // 静态布局，宠物继续滑走会和它错位。就地落位，不弹回角落。
+      // 开菜单前停住飞行中的宠物（dsh-pet stopThrow 同款）：菜单是窗口内静态
+      // 布局，宠物继续滑走会和它错位。就地落位，不弹回角落。
       if (flingRef.current !== null) {
         cancelFling();
         savePosition(posRef.current.x, posRef.current.y);
       }
-      // 吃白饭进行中窗口已是游戏场尺寸（比菜单需求大得多），不再改尺寸——
-      // 这里任何 set_size 都会把游戏场裁掉（计分牌只剩底部一截戳进窗口顶）。
-      const pet = settingsRef.current;
-      // 浏览器 dev 里没有真实窗口可挪，补偿平移与 resize/move 都只在 Tauri 外壳生效。
-      if (pet && !gameActiveRef.current && isPetRuntime()) {
-        const box = menuWindowBox(posRef.current, pet.size, screenSize());
-        menuBackRef.current = { x: posRef.current.x, y: posRef.current.y };
-        // 扩窗/挪窗是临时态：给 .pet-root 反向平移补偿，宠物视觉位置不动。
-        setMenuOffset({ x: posRef.current.x - box.x, y: posRef.current.y - box.y });
-        void resizePetWindow(box.w, box.h);
-        if (box.x !== posRef.current.x || box.y !== posRef.current.y) {
-          void movePetWindow(box.x, box.y, getPetWindowMoveGeneration());
-        }
-      }
-      // 扩窗期间钩子几何（按宠物盒算）失真，全窗放行；关菜单/退场结束交还。
+      // 原版模型：窗口尺寸恒定（召唤时就按菜单需求留够余量），菜单 clamp 进
+      // 「窗口 ∩ 屏幕」，右键不再扩窗/挪窗——这是「右键桌宠不变大」的根因。
+      // 菜单悬停期间整窗放行，关菜单交还命中盒（钩子按本体盒判定）。
       pushHitRect(true);
     }
   };
@@ -1286,19 +1311,11 @@ export default function PetView({ variant = "window", externalSettings }: {
     }
   }, []);
 
-  // 菜单退场播完再复原窗口：缩窗、挪回原位、交还 hit 都在这里，避免淡出被裁。
+  // 菜单退场播完再交还 hit（窗口尺寸恒定，没有缩窗/挪回）。吃白饭进行中 hit 由
+  // startGame / haltGame 接管，这里不插手。
   useEffect(() => {
-    if (inline || menuExit.visible || menuBackRef.current === null) return;
-    const back = menuBackRef.current;
-    menuBackRef.current = null;
-    setMenuOffset({ x: 0, y: 0 });
-    // 菜单之后紧接着开了吃白饭：扩窗与 hit 由 startGame / haltGame 接管，这里不插手。
+    if (inline || menuExit.visible) return;
     if (gameActiveRef.current) return;
-    const pet = settingsRef.current;
-    if (pet) {
-      void resizePetWindow(pet.size, Math.round(pet.size * PET_HEIGHT_RATIO));
-      void movePetWindow(back.x, back.y, getPetWindowMoveGeneration());
-    }
     pushHitRect(false);
   }, [inline, menuExit.visible, pushHitRect]);
 
@@ -1334,6 +1351,16 @@ export default function PetView({ variant = "window", externalSettings }: {
   if (!settings.enabled) {
     return <div className="pet-root pet-off" role="status">桌宠已关闭</div>;
   }
+
+  // 原版大窗模型：宠物在窗口局部的锚点（余量中心），菜单/命中/渲染共用。
+  const winBox = petWindowBox(settings.size);
+  // 菜单限高按「窗口 ∩ 屏幕」可见区，不按窗口高度：贴屏幕边缘时窗口一半在屏外，
+  // 若按 100% 窗口高撑满，菜单底部会被 OS 裁掉（截图中「回到右下角/退出桌宠」消失）。
+  // 对齐 dsh-pet mount.ts 的 maxHeight = clamp.h - 16，超出项在菜单内滚动。
+  const layoutVis = inline
+    ? { x0: 0, y0: 0, x1: window.innerWidth, y1: window.innerHeight }
+    : windowVisibleRect(pos, settings.size);
+  const menuMaxH = Math.max(120, Math.round(layoutVis.y1 - layoutVis.y0) - 16);
 
   // 两种形态统一：交互只挂在角色矩形命中层（.pet-hit）。整个窗口可交互时
   // （旧实现 stage inset:0），点角色头顶留白与透明边角也会触发反应；外壳钩子
@@ -1400,7 +1427,7 @@ export default function PetView({ variant = "window", externalSettings }: {
     <>
       {flyoutPos && createPortal(
         <div ref={catFlyoutRef} className="pet-menu pet-menu-flyout" role="menu" aria-label="动作分类"
-          style={{ left: flyoutPos.left, top: flyoutPos.top }}
+          style={{ left: flyoutPos.left, top: flyoutPos.top, maxHeight: menuMaxH }}
           onMouseEnter={menuEnter} onMouseLeave={menuLeave}
           onClick={(e) => e.stopPropagation()}>
           {animCatRows()}
@@ -1409,7 +1436,7 @@ export default function PetView({ variant = "window", externalSettings }: {
       )}
       {animCatOpen && animFlyoutPos && createPortal(
         <div ref={animFlyoutRef} className="pet-menu pet-menu-flyout" role="menu" aria-label="动画名"
-          style={{ left: animFlyoutPos.left, top: animFlyoutPos.top }}
+          style={{ left: animFlyoutPos.left, top: animFlyoutPos.top, maxHeight: menuMaxH }}
           onMouseEnter={menuEnter} onMouseLeave={menuLeave}
           onClick={(e) => e.stopPropagation()}>
           {(ANIM_CATS.find((c) => c.label === animCatOpen)?.pool ?? []).map((name) => (
@@ -1437,14 +1464,17 @@ export default function PetView({ variant = "window", externalSettings }: {
         "--pet-char-top": String(PET_CHAR_TOP),
         "--pet-bubble-bottom": String(PET_BUBBLE_BOTTOM),
         "--pet-opacity": String((settings.opacity ?? 100) / 100),
-        // 内嵌形态：盒子就是体型大小，位置经 transform 落在视口内（独立窗口位置即窗口本身）。
+        // 独立窗：本体锚在窗口内的余量中心（原版模型），CSS 用它定位 stage/hit/bubble。
+        // 吃白饭游戏期沿用旧坐标系（本体贴窗口原点、游戏层铺满窗口），此时偏移归零。
+        ...(!inline ? {
+          "--pet-offset-x": `${gameOn ? 0 : winBox.offsetX}px`,
+          "--pet-offset-y": `${gameOn ? 0 : winBox.offsetY}px`,
+        } : {}),
+        // 内嵌形态：盒子就是体型大小，位置经 transform 落在视口内。
         ...(inline ? {
           width: `${settings.size}px`,
           height: `${Math.round(settings.size * PET_HEIGHT_RATIO)}px`,
           transform: `translate(${Math.round(pos.x)}px, ${Math.round(pos.y)}px)`,
-        } : (menuOffset.x !== 0 || menuOffset.y !== 0) ? {
-          // 菜单期窗口被挪进屏幕：反向平移补偿，宠物视觉位置不动（flyout 已 portal 到 body）。
-          transform: `translate(${menuOffset.x}px, ${menuOffset.y}px)`,
         } : {}),
       } as unknown as CSSProperties}
     >
@@ -1478,6 +1508,7 @@ export default function PetView({ variant = "window", externalSettings }: {
                 // JS 量测落点优先；量测前先贴宠物右侧兜底（不再写死角色中心 + translate(-50%,-50%)）。
                 left: Math.round(menuPos?.left ?? pos.x + settings.size + 6),
                 top: Math.round(menuPos?.top ?? pos.y),
+                maxHeight: menuMaxH,
               }}
               onClick={(e) => e.stopPropagation()}>
               {menuItems}
@@ -1487,10 +1518,8 @@ export default function PetView({ variant = "window", externalSettings }: {
           document.body,
         )
       ) : (
-        // 独立窗主菜单也必须 portal 到 body：.pet-root 在菜单期带 translate(menuOffset)
-        // 反向平移补偿，菜单留在 root 里会被再平移一次（锚点已按 menuOffset 算过），
-        // 贴右边缘时翻左算出 left:254 却渲染在 654——「又跳回右边」。portal 到 body
-        // 才与飞出面板同处视口坐标，锚点只算一次。
+        // 独立窗主菜单 portal 到 body，与飞出面板同处窗口视口坐标；窗口尺寸恒定，
+        // 菜单 clamp 在窗口内，锚点按宠物固定偏移算一次即可。
         createPortal(
           <div className="pet-menu-backdrop is-window"
             data-closing={menuExit.closing ? "" : undefined}
@@ -1503,8 +1532,9 @@ export default function PetView({ variant = "window", externalSettings }: {
               onAnimationEnd={menuExit.onAnimationEnd}
               onMouseEnter={menuEnter} onMouseLeave={menuLeave}
               style={{
-                left: Math.round(menuPos?.left ?? menuOffset.x + settings.size + 6),
-                top: Math.round(menuPos?.top ?? menuOffset.y),
+                left: Math.round(menuPos?.left ?? winBox.offsetX + settings.size + 6),
+                top: Math.round(menuPos?.top ?? winBox.offsetY),
+                maxHeight: menuMaxH,
               }}
               onClick={(e) => e.stopPropagation()}>
               {menuItems}

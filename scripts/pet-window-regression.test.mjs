@@ -20,6 +20,103 @@ const petCss = readFileSync("frontend/src/styles/pet.css", "utf8");
 const petShell = readFileSync("src-tauri/src/lib.rs", "utf8");
 const mainEntry = readFileSync("frontend/src/main.tsx", "utf8");
 const petSettingsSrc = readFileSync("src/settings/settings.ts", "utf8");
+const petAssetsSrc = readFileSync("frontend/src/features/pet/petAssets.ts", "utf8");
+
+// ── 原版大窗模型：窗口恒定 = 本体 + 四边余量，本体偏移贯穿全链路 ──
+// 旧模型窗口紧贴角色、右键菜单临时扩窗+挪窗+反向平移+抑制 resize+退场复原，
+// 一条补偿链上每个环节都是失效点（pitfalls 108-113）。原版靠窗口常驻余量让
+// 菜单 clamp 进「窗口∩工作区」，右键全程不 resize——「桌宠不变大」的根因。
+assert(
+  petAssetsSrc.includes("export function petWindowBox(size: number)") && petAssetsSrc.includes("MENU_CAP"),
+  "体型→恒定窗口盒的换算须收敛到 petWindowBox，且按菜单所需余量补足",
+);
+assert(
+  petAssetsSrc.includes("export function petHitFractions(size: number)"),
+  "命中盒须由 petHitFractions 提供四边占比（大窗下透明余区不参与命中）",
+);
+assert(
+  petAssetsSrc.includes("export function bodyToWindowPos") && petAssetsSrc.includes("export function windowToBodyPos"),
+  "本体屏幕位置 ↔ 窗口左上角须有互逆换算，存档语义保持为本体位置",
+);
+assert(
+  petWindow.includes("export async function setPetHit(box: PetHitFractions") && !petWindow.includes("setPetHit(topFrac"),
+  "命中上报须传完整四边占比，不能再只传头顶比例（大窗下角色不占满窗口宽）",
+);
+assert(
+  petShell.includes("PET_HIT_BOX") && !petShell.includes("PET_HIT_TOP"),
+  "Rust 钩子须按完整命中盒占比判定，不能只按窗口宽×头顶比例",
+);
+assert(
+  petShell.includes("left: f64") && petShell.includes("bottom: f64"),
+  "pet_window_set_hit 须接收四边占比参数",
+);
+assert(
+  petSection.includes("petWindowBox(size)") && mainEntry.includes("petWindowBox(size)"),
+  "召唤与设置页改体型都须用恒定窗口盒口径",
+);
+assert(
+  !petView.includes("menuWindowBox(") && !petView.includes("setMenuOffset(") && !petView.includes("menuBackRef"),
+  " PetView 不得残留扩窗/挪窗/反向平移补偿链——原版模型窗口尺寸恒定",
+);
+assert(
+  petView.includes("bodyToWindowPos(next, size)"),
+  "独立窗移动须把本体屏幕位置换算成窗口左上角",
+);
+// 原生拖动必须按「本体命中盒」钳制，不能按窗口矩形：大窗模型下窗口比本体大且带
+// 偏移，按窗口矩形钳会把本体困在窗口余量之间（左右各缩 offsetX）拖不到屏幕边缘。
+{
+  const clampStart = petShell.indexOf("fn pet_clamped_drag_target");
+  const clampEnd = petShell.indexOf("/// 左键释放的最终定位", clampStart);
+  assert(clampStart >= 0 && clampEnd > clampStart, "pet_clamped_drag_target 应存在");
+  const clampBlock = petShell.slice(clampStart, clampEnd);
+  assert(
+    clampBlock.includes("PET_HIT_BOX") && clampBlock.includes("hit_l") && clampBlock.includes("hit_r"),
+    "原生拖动钳制须按本体命中盒四边占比反推窗口可达范围，允许透明余量挂出屏外",
+  );
+  assert(
+    clampBlock.includes("bounds.x.saturating_sub(hit_l)") && clampBlock.includes("saturating_sub(hit_r)"),
+    "窗口左/右可达边界须退掉命中盒偏移，本体才能拖到屏幕边缘",
+  );
+  assert(
+    !clampBlock.includes("bounds_size.width.saturating_sub(window_size.width)"),
+    "不得再按窗口矩形钳制——大窗模型下这会让本体被困在屏幕中间的框里",
+  );
+}
+
+// ── 独立窗松手要接回甩抛物理（撞边界/落地），不能「粘鼠标」原地落位 ──
+// 原生拖动期间窗口由外壳逐帧直移，WebView 收不到 pointermove，前端算不出速度：
+// 旧实现 finishNativeDrag 只落位存档不进 startFling，独立窗松手就停住、没有
+// 内嵌形态那种甩出去撞墙的反馈。现在 Rust 拖动线程采样最近 ~120ms 光标速度，
+// 随释放上报；前端接回 startFling。旧壳没有速度时退化为「松手即落位」。
+assert(
+  petShell.includes("PET_DRAG_SAMPLES") && petShell.includes("pet_drag_velocity_from"),
+  "Rust 拖动线程须采样光标并算释放速度",
+);
+assert(
+  petShell.includes("PET_DRAG_RELEASE_VEL") && petShell.includes("samples.push((now, cursor.x, cursor.y))"),
+  "释放速度须在拖动线程按时间戳采样（含位置未变的帧，停住再松手不误判高速）",
+);
+assert(
+  petShell.includes("logical_velocity = (vel_phys_x / scale, vel_phys_y / scale)")
+    && petShell.includes("Result<(bool, Option<(f64, f64)>, (f64, f64)), String>"),
+  "pet_window_drag_released 须把物理 px/s 换算成逻辑 px/s 随释放上报",
+);
+assert(
+  petWindow.includes("velocity: { x: number; y: number } | null") && petWindow.includes("velocity: parsePoint(result[2])"),
+  "takePetDragRelease 须解析新壳的第三元速度，并兼容只返回坐标/boolean 的旧壳",
+);
+const finishDragAt = petView.indexOf("const finishNativeDrag = useCallback((");
+const finishDragBlock = finishDragAt >= 0
+  ? petView.slice(finishDragAt, petView.indexOf("// Windows 的原生拖动循环", finishDragAt))
+  : "";
+assert(
+  finishDragBlock.includes("if (velocity)") && finishDragBlock.includes("startFling(velocity.x, velocity.y)"),
+  "原生拖动收尾须把上报速度接回 startFling——否则独立窗松手粘鼠标、无撞边界反馈",
+);
+assert(
+  (petView.match(/finishNativeDrag\(position, velocity\)/g) || []).length >= 3,
+  "所有释放查询点（pointerup/pointercancel/轮询）都要把速度传给收尾",
+);
 
 // ── 启动召唤：存档位置必须按当前屏幕钳制，口径与 PetView 一致 ──
 // 换屏/旧分辨率存下的 x/y 直接下发会让窗口开在屏外：页面还没加载，
@@ -42,7 +139,7 @@ assert(petView.includes("startPetDragging()"), "独立桌宠越过拖动阈值�
 assert(petView.includes("finishNativeDrag"), "独立桌宠原生拖动必须有统一收尾路径");
 assert(petView.includes("getPetWindowPosition()"), "原生拖动结束必须读取窗口实际位置，而不是相信最后一帧页面坐标");
 assert(petView.includes("takePetDragRelease()"), "原生拖动必须轮询全局左键释放信号，覆盖 WebView 收不到 pointerup");
-assert(petView.includes("finishNativeDrag(position)"), "原生释放确认应把 Rust 返回的最终坐标传给收尾逻辑");
+assert(petView.includes("finishNativeDrag(position, velocity)"), "原生释放确认应把 Rust 返回的最终坐标与甩抛速度传给收尾逻辑");
 assert(petView.includes("releasedPosition: { x: number; y: number } | null"), "原生拖动收尾应接收释放时最终坐标");
 assert(petView.includes("const applyLocalPos = useCallback"), "原生释放收尾应有只同步页面状态的位置出口");
 const finishStart = petView.indexOf("const finishNativeDrag = useCallback");
@@ -59,7 +156,7 @@ assert(petShell.includes("value < PET_MOVE_GENERATION.load"), "Rust 应丢弃拖
 assert(petWindow.includes('invoke<[number, number]>("pet_window_position"'), "pet-window 应暴露原生位置读取命令");
 assert(petWindow.includes('invoke<unknown>("pet_window_drag_released"'), "pet-window 应暴露原生拖动释放查询命令");
 assert(petWindow.includes("旧壳只返回 boolean"), "释放查询应兼容旧壳的 boolean 返回值");
-assert(petWindow.includes("position: { x: point[0], y: point[1] }"), "释放查询应解析新壳返回的最终坐标");
+assert(petWindow.includes("function parsePoint") && petWindow.includes("position: parsePoint(result[1])"), "释放查询应解析新壳返回的最终坐标");
 assert(petShell.includes("PET_DRAG_RELEASE_POINT"), "原生拖动必须记录释放时的全局鼠标坐标");
 assert(petShell.includes("PhysicalPosition::new"), "原生拖动释放必须用物理坐标重新定位窗口，绕过工作区限制");
 assert(petShell.includes("cursor_x.saturating_sub(origin.offset_x)"), "原生拖动释放定位必须保留按下时的光标偏移");
@@ -104,8 +201,8 @@ assert(
     + "resize 监听把它缩回去就是场地当场坍塌",
 );
 assert(
-  reconcile.includes("window.innerWidth !== pet.size || window.innerHeight !== petHeight"),
-  "窗口尺寸没差就不发 set_size：同尺寸 set_size 也会触发 resize 事件，放开就是 250ms 一次的拉库打转",
+  reconcile.includes("window.innerWidth !== box.w || window.innerHeight !== box.h"),
+  "窗口尺寸没差就不发 set_size：同尺寸 set_size 也会触发 resize 事件，放开就是 250ms 一次的拉库打转；尺寸口径用原版大窗盒",
 );
 assert(
   reconcile.includes("clampPosition(posRef.current.x, posRef.current.y, pet.size, screenSize())"),
@@ -183,8 +280,20 @@ assert(
 assert(petCss.includes(".pet-root.is-window .pet-stage"), "独立窗动作舞台应按适配后的体型定位");
 assert(petCss.includes(".pet-root.is-window .pet-hit"), "独立窗命中区应随适配后的角色收缩");
 assert(
-  petCss.includes("top: max(0px, calc(var(--pet-box-height) - var(--pet-size) * var(--pet-bubble-bottom) - var(--pet-bubble-height)))"),
-  "独立窗气泡必须限制在窗口内，避免短视口裁掉整行文字",
+  petCss.includes("top: calc(var(--pet-offset-y) + max(0px, calc(var(--pet-box-height) - var(--pet-size) * var(--pet-bubble-bottom) - var(--pet-bubble-height))))"),
+  "独立窗气泡须按本体偏移定位并限制在窗口内，避免短视口裁掉整行文字",
+);
+assert(
+  petCss.includes("left: calc(var(--pet-offset-x) + var(--pet-size) / 2)"),
+  "独立窗气泡横向须跟本体偏移，不能贴窗口原点",
+);
+assert(
+  petCss.includes("inset: var(--pet-offset-y) auto auto var(--pet-offset-x)"),
+  "独立窗动作舞台须锚在本体偏移处（原版大窗模型），不能贴窗口原点",
+);
+assert(
+  petCss.includes(".pet-root.is-window .pet-hit") && petCss.includes("top: calc(var(--pet-offset-y) + var(--pet-size) * var(--pet-char-top))"),
+  "独立窗命中层须跟本体偏移，透明余区不该挡点击",
 );
 const inlineNoScale = (() => {
   const at = cssLines.indexOf(".pet-root.is-inline {");
@@ -273,26 +382,27 @@ for (const command of commands) {
   );
 }
 
-// ── 吃白饭进行中，右键菜单开/关都不许改窗口尺寸 ──
-// 游戏场靠扩窗存在；菜单扩窗（比游戏场小）或关菜单复原都会当场把游戏场裁掉——
-// 计分牌（bg-elevated 白底 + accent-ink 大号数字）只剩底部一截戳进窗口顶，
-// 看起来像「显示不全」，游戏还在隐身运行，点击反应也被收场逻辑吞掉。
+// ── 右键菜单开/关绝不改窗口尺寸（原版大窗模型的核心不变量）──
+// 旧实现右键扩窗、关菜单缩窗，用户看到「桌宠变大」；原版靠常驻余量让菜单
+// clamp 进窗口，窗口全程恒定。这里钉住：onContextMenu 与退场 effect 都不含
+// resizePetWindow / movePetWindow，尺寸变化只由体型和解/召唤那条链负责。
 {
   const ctxStart = petView.indexOf("const onContextMenu = ");
   const ctxEnd = petView.indexOf("const onKeyDown", ctxStart);
   assert(ctxStart >= 0 && ctxEnd > ctxStart, "onContextMenu 应存在");
   const ctxBlock = petView.slice(ctxStart, ctxEnd);
   assert(
-    ctxBlock.includes("!gameActiveRef.current"),
-    "右键菜单扩窗前必须跳过吃白饭游戏态——游戏场尺寸更大，改尺寸=当场裁掉计分牌与游戏场",
+    !ctxBlock.includes("resizePetWindow(") && !ctxBlock.includes("movePetWindow("),
+    "右键开菜单不得扩窗/挪窗——这是「右键桌宠变大」的根因，原版模型下窗口尺寸恒定",
   );
-  const restoreStart = petView.indexOf("// 菜单退场播完再复原窗口");
+  assert(ctxBlock.includes("cancelFling()"), "开菜单前仍要停住甩抛，避免宠物滑走与静态菜单错位");
+  const restoreStart = petView.indexOf("// 菜单退场播完再交还 hit");
   const restoreEnd = petView.indexOf("// Esc 只由最上层菜单消费", restoreStart);
-  assert(restoreStart >= 0 && restoreEnd > restoreStart, "菜单退场复原 effect 应存在");
+  assert(restoreStart >= 0 && restoreEnd > restoreStart, "菜单退场交还 hit 的 effect 应存在");
   const restoreBlock = petView.slice(restoreStart, restoreEnd);
   assert(
-    restoreBlock.includes("gameActiveRef.current"),
-    "关菜单复原尺寸必须跳过吃白饭游戏态——复原交给 haltGame 的收场路径",
+    !restoreBlock.includes("resizePetWindow(") && !restoreBlock.includes("movePetWindow("),
+    "关菜单不得缩窗/挪窗；窗口尺寸恒定，退场只交还命中区",
   );
 }
 
@@ -316,19 +426,10 @@ for (const command of commands) {
   const ctxStart = petView.indexOf("const onContextMenu = ");
   const ctxEnd = petView.indexOf("const onKeyDown", ctxStart);
   const ctxBlock = petView.slice(ctxStart, ctxEnd);
-  assert(
-    ctxBlock.includes("menuWindowBox("),
-    "扩窗尺寸必须按菜单内容与屏幕可用空间计算，不得写死 grow 常量",
-  );
-  assert(!ctxBlock.includes("270 - Math.round(pet.size / 2)"), "不得再用写死的扩窗宽度");
   assert(ctxBlock.includes("cancelFling()"), "开菜单前必须停住甩抛，否则宠物滑走与菜单错位");
   assert(
-    ctxBlock.includes("movePetWindow(box.x, box.y"),
-    "贴边时窗口须挪进屏幕，菜单才不会被 OS 裁掉",
-  );
-  assert(
-    petView.includes("setMenuOffset({ x: posRef.current.x - box.x"),
-    "挪窗后须给宠物反向平移补偿，保持视觉位置不动",
+    !ctxBlock.includes("resizePetWindow(") && !ctxBlock.includes("movePetWindow("),
+    "原版大窗模型下开菜单不得改窗口尺寸/位置",
   );
 
   assert(petView.includes('useExitVisible(menuOpen, "petMenuOut")'), "菜单退场须走 useExitVisible");
@@ -362,7 +463,7 @@ for (const command of commands) {
     "不得再用手风琴式的向下展开动画名列表（pet-menu-sub2），已改为平铺飞出",
   );
   assert(
-    petView.includes("window.innerHeight - 8 - h") && (petView.match(/getBoundingClientRect\(\)\.height/g) || []).length >= 2,
+    petView.includes("vis.y1 - 8 - h") && (petView.match(/getBoundingClientRect\(\)\.height/g) || []).length >= 2,
     "长列表飞出面板须在渲染后量测真实高度并把 top 钳进视口——写死 FLYOUT_H 会让长列表底部出界",
   );
   assert(
@@ -390,12 +491,27 @@ for (const command of commands) {
   );
   // dsh-pet 同款贴边落点：右侧不足翻左侧，主菜单和飞出面板都不能写死容器中心。
   assert(
-    petView.includes("if (left + rect.width > cw - pad)") && petView.includes("const flipped = petLeft - rect.width - gap"),
+    petView.includes("if (left + rect.width > vis.x1 - pad)") && petView.includes("const flipped = petLeft - rect.width - gap"),
     "主菜单右侧空间不足须翻到宠物左侧，不能停在窗口中心",
   );
   assert(
-    petView.includes("const petLeft = inline ? pos.x : menuOffset.x"),
-    "独立窗菜单锚点须取反向平移补偿后的宠物局部坐标，否则扩窗/挪窗后锚点失真",
+    petView.includes("function windowVisibleRect") && petView.includes("windowVisibleRect(pos, settings.size)"),
+    "独立窗菜单须 clamp 到「窗口 ∩ 屏幕」可见区——贴边时窗口左上角在屏外，只 clamp 进窗口会被 OS 裁",
+  );
+  // 菜单限高必须按可见区（clamp.h - 16，对齐 dsh-pet mount.ts），不能按窗口高度：
+  // 大窗模型贴屏幕底边时窗口下半在屏外，CSS max-height:100%（窗口高）会让菜单撑满、
+  // 底部项被 OS 裁掉（「回到右下角/退出桌宠」看不见）。限高后超出的项在菜单内滚动。
+  assert(
+    petView.includes("const menuMaxH = Math.max(120, Math.round(layoutVis.y1 - layoutVis.y0) - 16)"),
+    "菜单限高须按「窗口∩屏幕」可见区高度−16，不能用窗口高度",
+  );
+  assert(
+    (petView.match(/maxHeight: menuMaxH/g) || []).length >= 3,
+    "主菜单 + 两级飞出面板都要按可见区限高，贴边时底部项可滚动而非被裁",
+  );
+  assert(
+    petView.includes("const petLeft = inline ? pos.x : box.offsetX"),
+    "独立窗菜单锚点须取本体在恒定窗口内的固定偏移（原版模型），窗口不挪动",
   );
 }
 
@@ -421,11 +537,10 @@ for (const command of commands) {
     petView.includes("menuEverEnteredRef") && petView.includes("if (!menuEverEnteredRef.current) return;"),
     "必须等鼠标真的进入过菜单树，离开才关：菜单弹在宠物旁边、开局鼠标在菜单外，没这道闸时右键后动一下鼠标就会被误关并复原窗口",
   );
-  // 独立窗主菜单 portal 到 body：.pet-root 的 menuOffset 反向平移会把留在 root 里的菜单二次平移，
-  // 贴右边缘翻左算出 254 却渲染在 654（看起来没翻、又跳回中间）。两种形态必须都 portal。
+  // 两种形态的主菜单/飞出面板都 portal 到 body，统一在窗口视口坐标里定位。
   assert(
     petView.includes('pet-menu-backdrop is-window') && (petView.match(/createPortal\(/g) || []).length >= 3,
-    "独立窗主菜单背板必须 portal 到 body（第三处 createPortal），脱离 .pet-root 的 menuOffset 反向平移包含块",
+    "独立窗主菜单背板必须 portal 到 body（第三处 createPortal），与飞出面板同处窗口视口坐标",
   );
   assert(
     petCss.includes(".pet-menu-backdrop.is-window") && petCss.includes("position: fixed"),

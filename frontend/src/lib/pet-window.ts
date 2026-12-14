@@ -131,29 +131,40 @@ export type PetDragRelease = {
   released: boolean;
   /** Rust 已按释放时全局光标和按下偏移算出的最终逻辑坐标；旧壳返回 null。 */
   position: { x: number; y: number } | null;
+  /** 释放瞬间的甩抛初速度（逻辑 px/s），由 Rust 拖动线程采样；旧壳返回 null。 */
+  velocity: { x: number; y: number } | null;
 };
+
+/** 把 [x, y] 数组解析成有限数坐标，形状不对返回 null。 */
+function parsePoint(value: unknown): { x: number; y: number } | null {
+  if (
+    Array.isArray(value)
+    && value.length >= 2
+    && typeof value[0] === "number"
+    && Number.isFinite(value[0])
+    && typeof value[1] === "number"
+    && Number.isFinite(value[1])
+  ) {
+    return { x: value[0], y: value[1] };
+  }
+  return null;
+}
 
 /** 查询全局钩子记录的左键释放，覆盖原生拖动吞掉 WebView pointerup 的情况。 */
 export async function takePetDragRelease(): Promise<PetDragRelease> {
-  const empty: PetDragRelease = { released: false, position: null };
+  const empty: PetDragRelease = { released: false, position: null, velocity: null };
   if (!isPetRuntime()) return empty;
   try {
     const result = await invoke<unknown>("pet_window_drag_released");
-    // 新壳返回 [released, [x, y] | null]；旧壳只返回 boolean。
-    if (typeof result === "boolean") return { released: result, position: null };
+    // 最新壳返回 [released, [x, y] | null, [vx, vy]]；上一版壳返回 [released, [x, y] | null]；
+    // 最早旧壳只返回 boolean。逐级兼容，缺速度时前端退化为「松手即落位」。
+    if (typeof result === "boolean") return { released: result, position: null, velocity: null };
     if (!Array.isArray(result) || typeof result[0] !== "boolean") return empty;
-    const point = result[1];
-    if (
-      Array.isArray(point)
-      && point.length >= 2
-      && typeof point[0] === "number"
-      && Number.isFinite(point[0])
-      && typeof point[1] === "number"
-      && Number.isFinite(point[1])
-    ) {
-      return { released: result[0], position: { x: point[0], y: point[1] } };
-    }
-    return { released: result[0], position: null };
+    return {
+      released: result[0],
+      position: parsePoint(result[1]),
+      velocity: parsePoint(result[2]),
+    };
   } catch {
     return empty;
   }
@@ -179,14 +190,24 @@ export async function setPetAlwaysOnTop(alwaysOnTop: boolean): Promise<boolean> 
   }
 }
 
+export type PetHitFractions = { left: number; top: number; right: number; bottom: number };
+
 /**
- * 上报角色头顶占比（相对窗口宽）+ 是否交互中（拖拽）。命中判定由外壳钩子按
- * 窗口矩形现场计算，坐标天然同源。失败静默——钩子没起来只是少一层穿透优化。
+ * 上报「本体命中盒在窗口内的四边占比」+ 是否交互中（拖拽）。
+ * 原版大窗模型下窗口比角色大、角色还带偏移，钩子必须按完整盒判定（不能只按
+ * 头顶线 + 整窗宽）。占比无量纲，主进程 × 窗口物理矩形现场算，跨进程不传绝对
+ * 像素（DPI 同源，见 lib.rs）。失败静默——钩子没起来只是少一层穿透优化。
  */
-export async function setPetHit(topFrac: number, active: boolean): Promise<boolean> {
+export async function setPetHit(box: PetHitFractions, active: boolean): Promise<boolean> {
   if (!isPetRuntime()) return false;
   try {
-    await invoke("pet_window_set_hit", { topFrac, active });
+    await invoke("pet_window_set_hit", {
+      left: box.left,
+      top: box.top,
+      right: box.right,
+      bottom: box.bottom,
+      active,
+    });
     return true;
   } catch {
     return false;

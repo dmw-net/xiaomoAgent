@@ -26,6 +26,9 @@ body[data-pet="1"] {
 .pet-root.is-window {
   --pet-size: min(var(--pet-preferred-size), 100vw, calc(100vh / var(--pet-height-ratio)));
   --pet-box-height: calc(var(--pet-size) * var(--pet-height-ratio));
+  /* 原版大窗模型：本体锚在窗口内余量中心（偏移由 PetView 内联写出，游戏期归零）。 */
+  --pet-offset-x: 0px;
+  --pet-offset-y: 0px;
 }
 
 .pet-loading,
@@ -49,7 +52,7 @@ body[data-pet="1"] {
 }
 
 .pet-root.is-window .pet-stage {
-  inset: 0 auto auto 0;
+  inset: var(--pet-offset-y) auto auto var(--pet-offset-x);
   width: var(--pet-size);
   height: var(--pet-box-height);
 }
@@ -220,8 +223,8 @@ body[data-pet="1"] {
 /* 气泡跟随角色盒；头顶空位较小时优先保留完整气泡。 */
 .pet-root.is-window .pet-bubble {
   --pet-bubble-height: calc(var(--pet-bubble-line-height) + 2 * var(--space-2));
-  left: calc(var(--pet-size) / 2);
-  top: max(0px, calc(var(--pet-box-height) - var(--pet-size) * var(--pet-bubble-bottom) - var(--pet-bubble-height)));
+  left: calc(var(--pet-offset-x) + var(--pet-size) / 2);
+  top: calc(var(--pet-offset-y) + max(0px, calc(var(--pet-box-height) - var(--pet-size) * var(--pet-bubble-bottom) - var(--pet-bubble-height))));
   bottom: auto;
 }
 
@@ -364,6 +367,8 @@ body[data-pet="1"] {
 }
 
 .pet-root.is-window .pet-hit {
+  left: var(--pet-offset-x);
+  top: calc(var(--pet-offset-y) + var(--pet-size) * var(--pet-char-top));
   right: auto;
   bottom: auto;
   width: var(--pet-size);

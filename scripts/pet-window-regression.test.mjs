@@ -729,6 +729,25 @@ assert(
   );
 }
 
+// ── 关闭主窗的生命周期：不驻留托盘时必须连桌宠窗口一起收掉并退出 ──
+// 桌宠是独立透明窗口：主窗关掉后它还会撑着 Tauri 事件循环不退出，结果无主窗、无托盘，
+// 桌宠变成关不掉的孤儿进程。托盘常驻关闭时关主窗 = 退出小茉。
+assert(
+  petShell.includes("if let Some(pet) = app.get_webview_window(\"pet\")")
+    && petShell.includes("let _ = pet.destroy();")
+    && petShell.includes("app.exit(0);"),
+  "不驻留托盘时关闭主窗必须销毁桌宠窗口并显式退出应用（RunEvent::Exit 收掉 sidecar）",
+);
+{
+  const closeStart = petShell.indexOf("WindowEvent::CloseRequested { api, .. } => {");
+  const closeEnd = petShell.indexOf("_ => {}", closeStart);
+  const closeBlock = petShell.slice(closeStart, closeEnd);
+  assert(
+    closeBlock.indexOf("if tray_enabled(app)") < closeBlock.indexOf("app.exit(0)"),
+    "关窗分支：托盘常驻走隐藏，非托盘常驻走退出，两条路不能混",
+  );
+}
+
 console.log("pet-window-regression: 全部断言通过（桌面宠物窗口同步自愈结构在位）");
 
 

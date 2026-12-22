@@ -296,6 +296,15 @@ pub fn run() {
                                     if let Some(window) = app.get_webview_window("main") {
                                         let _ = window.hide();
                                     }
+                                } else {
+                                    // 不驻留托盘：关主窗 = 退出小茉。桌宠是独立透明窗口，
+                                    // 主窗关掉后它还会撑着进程不退出（无主窗、无托盘，桌宠
+                                    // 变成关不掉的孤儿）；这里连桌宠窗口一起销毁并显式退出
+                                    // （RunEvent::Exit 会收掉 sidecar）。
+                                    if let Some(pet) = app.get_webview_window("pet") {
+                                        let _ = pet.destroy();
+                                    }
+                                    app.exit(0);
                                 }
                             }
                             _ => {}

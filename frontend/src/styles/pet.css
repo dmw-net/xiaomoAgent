@@ -511,9 +511,13 @@ body[data-pet="1"] {
 }
 
 #pet-baifan-layer .bf-score .plus {
+  position: absolute;
+  right: -6px;
+  top: -10px;
   font-size: var(--text-xs);
   font-weight: 800;
   color: var(--accent);
+  text-shadow: 0 1px 0 var(--bg-elevated);
 }
 
 #pet-baifan-layer .bf-toast {

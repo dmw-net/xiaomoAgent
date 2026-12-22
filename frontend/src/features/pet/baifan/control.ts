@@ -22,4 +22,10 @@ export interface PetGameControl {
   petSize(): number;
   /** 朝向：追饭跑动时设置（镜像由渲染层处理），收场复位。 */
   setFacing(dir: "left" | "right"): void;
+  /**
+   * 当前前台片段的播放进度（秒）。对应上游 transport.progress：
+   * 吃白饭靠它取真实片长（飞向嘴边的时长跟咀嚼同步）、判断期待片段何时进尾段（预卷交接），
+   * 以及确认追饭动画真的开始播了再发位移。SVG 回退/无视频进度时返回 null。
+   */
+  progress?(): { name: string; currentTime: number; duration: number; paused: boolean } | null;
 }

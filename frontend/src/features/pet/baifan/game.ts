@@ -3,12 +3,33 @@
  * 移植自 dsh-pet（MIT，baifan/show.ts），原版的宿主 HTTP/占用锁换成了**注入的宠物控制面**——
  * 小茉里演出与桌宠同页同源，直接驱动自己的动画/位置/气泡，不需要抢宠物的锁。
  *
- * 单一状态机：相位、朝向都在同一份场次状态里；所有等待都问片段回执（onClipEnd），
+ * 单一状态机：相位、朝向都在同一份场次状态里；所有等待都问片段进度/结束事件，
  * 不用「素材多长」的定时器——定时器在素材加载失败时照样会走到「播完」。
  * @module 桌宠吃白饭演出
  */
 import type { PetGameControl } from "./control";
-import { ARRIVE_PX, BUBBLE_MS, EAT_PX, FULL_EVERY, IDLE_MS, LINES, MOUTH_DX, MOUTH_RATIO, PATROL_SPEED_RATIO, REF_WIDTH, RUN_SPEED, SPAWN_MS, TRIP_MAX_MS, TRAVEL_MS, PREP_MS, SIDE_WATCH_MS } from "./constants";
+import {
+  ANIM_LEAD_MS,
+  ARRIVE_PX,
+  BUBBLE_MS,
+  EAT_PX,
+  FLY_FALLBACK_MS,
+  FULL_EVERY,
+  IDLE_MS,
+  LINES,
+  MOUTH_DX,
+  MOUTH_RATIO,
+  PATROL_SPEED_RATIO,
+  POLL_LATENCY_MS,
+  PRE_ROLL_SEC,
+  PREP_MS,
+  REF_WIDTH,
+  RUN_SPEED,
+  SPAWN_MS,
+  TRAVEL_MS,
+  TRIP_MAX_MS,
+  WAIT_BUDGET_MS,
+} from "./constants";
 import { createScene, type RiceItem } from "./scene";
 
 /** 相位：没开演 / 跑向底部 / 期待 / 追饭 / 吃。 */
@@ -55,8 +76,8 @@ export function createBaifanGame(pet: PetGameControl) {
   let anims: readonly [string, string, string, string, string] = ["", "", "", "", ""];
   /** 掉饭定时器。 */
   let spawnTimer = 0;
-  /** 追饭动画看门狗。 */
-  let sideWatch = 0;
+  /** 追饭循环动画是否已经在播：只在换片段（吃/收场）后重新拉起一次，不能每拍重播。 */
+  let sideActive = false;
   /** 收场钩子（PetView 复位模式/窗口用）。 */
   let onHalt: (() => void) | null = null;
 
@@ -89,6 +110,96 @@ export function createBaifanGame(pet: PetGameControl) {
     return new Promise((resolve) => pet.onClipEnd(() => resolve()));
   }
 
+  /**
+   * 取当前片段的真实时长（ms）：对齐上游 clipMs(playId)。
+   * 吃动画播多久，饭就飞多久——写死 3200ms 会和咀嚼节奏对不上（片段更长时饭早没了，更短时饭还在飞）。
+   */
+  async function clipMs(name: string): Promise<number> {
+    if (!pet.progress) return FLY_FALLBACK_MS;
+    for (let i = 0; i < 20; i++) {
+      const p = pet.progress();
+      if (p !== null && p.name === name && p.duration > 0.2) return p.duration * 1000;
+      if (!running) break;
+      await sleep(60);
+    }
+    return FLY_FALLBACK_MS;
+  }
+
+  /**
+   * 等片段播完（对齐上游 transport.waitPlayback）：
+   * 优先轮询进度；拿不到进度（SVG 回退）时退回 onClipEnd，再不行按 2.5s 兜底，别把演出卡死。
+   */
+  async function waitClipEnd(name: string): Promise<void> {
+    if (!pet.progress) {
+      await clipEnd();
+      return;
+    }
+    const started = performance.now();
+    let seen = false;
+    while (running) {
+      const p = pet.progress();
+      if (p !== null && p.name === name) {
+        seen = true;
+        if (p.duration > 0 && p.currentTime >= p.duration - 0.05) return;
+      } else if (seen) {
+        return;
+      } else if (performance.now() - started > 2500) {
+        return; // 没有该片段的视频进度（SVG 回退/加载失败）
+      }
+      await sleep(60);
+    }
+  }
+
+  /**
+   * 预卷交接（对齐上游 keepWarm）：等到片段播到尾段（片长 − 0.35s）就返回，
+   * 让下一段（追饭）提前接上，不在原地干站；进度缺失时按宽限时间放行。
+   */
+  async function keepWarm(name: string): Promise<void> {
+    if (!pet.progress) {
+      await clipEnd();
+      return;
+    }
+    const started = performance.now();
+    const deadline = started + WAIT_BUDGET_MS;
+    let seen = false;
+    while (running && performance.now() < deadline) {
+      const p = pet.progress();
+      if (p !== null && p.name === name) {
+        seen = true;
+        if (p.duration > 0.3 && p.currentTime >= p.duration - PRE_ROLL_SEC) return;
+        if (p.currentTime >= p.duration - 0.05) return;
+      } else if (seen) {
+        return;
+      } else if (performance.now() - started > POLL_LATENCY_MS + 800) {
+        return; // 进度接口拿不到这段（SVG 回退/素材加载失败）
+      }
+      await sleep(90);
+    }
+  }
+
+  /** 等片段真的开始播（对齐上游 waitPlayStarted）：先有跑步动画再位移，别「滑步」。 */
+  async function waitPlayStarted(name: string): Promise<void> {
+    if (!pet.progress) return;
+    const deadline = performance.now() + ANIM_LEAD_MS;
+    while (running && performance.now() < deadline) {
+      const p = pet.progress();
+      if (p !== null && p.name === name) return;
+      await sleep(40);
+    }
+  }
+
+  /** 确保追饭循环动画在播：已经播着就不重播（每拍重播会让跑步片段卡在开头几帧）。 */
+  function ensureChaseAnim(): void {
+    if (sideActive) return;
+    sideActive = true;
+    pet.playAnim(anims[1], true);
+  }
+
+  /** 停掉追饭动画的「在播」标记（换吃片段 / 收场时用）。 */
+  function stopChaseAnim(): void {
+    sideActive = false;
+  }
+
   /** 开演：建米饭层、置相位、跑状态机。anims：skin.baifan 的五段槽位。 */
   function start(names: readonly [string, string, string, string, string]): void {
     if (running) return;
@@ -97,6 +208,7 @@ export function createBaifanGame(pet: PetGameControl) {
     eaten = 0;
     patrolX = null;
     phase = "idle";
+    sideActive = false;
     ensureScene().toast("吃白饭 —— 开饭了");
     void runShow();
   }
@@ -110,7 +222,7 @@ export function createBaifanGame(pet: PetGameControl) {
       window.clearInterval(spawnTimer);
       spawnTimer = 0;
     }
-    stopSideWatch();
+    stopChaseAnim();
     ensureScene().clear();
     patrolX = null;
     pet.setFacing("left");
@@ -132,15 +244,20 @@ export function createBaifanGame(pet: PetGameControl) {
     }
   }
 
-  /** 一阶段：跑到底部。播 descend → 蓄力 → 滑行到随机落点（每次都不一样，是第一眼观感）。 */
+  /**
+   * 一阶段：跑到底部（对齐上游 phaseWalk）。
+   * 先朝落点转身 → 播跑向底部动画（不等待播完）→ 蓄力 PREP_MS → 滑行 TRAVEL_MS 到地面。
+   * 旧实现等整段动画播完再额外睡 2.1s 才动，角色会先干站很久、滑行时跑步动画早没了。
+   */
   async function phaseWalk(): Promise<void> {
     phase = "walk";
     const g = geom();
     const margin = Math.max(60, g.w / 2);
     const targetPx = margin + Math.random() * Math.max(10, g.vw - margin * 2);
+    facing = targetPx >= g.cx ? "right" : "left";
+    pet.setFacing(facing);
     pet.say(pickLine(LINES.down), 2400);
     pet.playAnim(anims[0], false);
-    await clipEnd();
     await sleep(PREP_MS);
     if (!running) throw new Halted();
     // moveTo 的目标是「宠物中心」对齐：盒左 = 目标 - 半宽（原版 pose 即中心语义）。
@@ -148,25 +265,48 @@ export function createBaifanGame(pet: PetGameControl) {
     if (!running) throw new Halted();
   }
 
-  /** 二阶段：期待开饭（循环播，等饭落地）。 */
+  /**
+   * 二阶段：期待开饭（对齐上游 phaseExpect）。
+   * 期待动画只播一遍并等到尾段（预卷交接）再进追饭——旧实现开循环后立刻进追饭，
+   * 期待片段根本没机会播。
+   */
   async function phaseExpect(): Promise<void> {
     phase = "expect";
     pet.say(pickLine(LINES.expect), 3000);
-    pet.playAnim(anims[2], true);
+    pet.playAnim(anims[2], false);
+    await keepWarm(anims[2]);
     if (!running) throw new Halted();
   }
 
-  /** 吃掉一份：饭飞到嘴边 → 随咀嚼变小 → 空碗落地 → 弹分数。 */
+  /**
+   * 吃掉一份（对齐上游 eatOne）：
+   * 停追饭动画 → 摘饭 → 贴地与吃动画并发 → 取真实片长 → 飞到嘴边 → 碗饭到点掉空碗
+   * → 等片段播完 → 计分/台词 → 回追饭相位。
+   */
   async function eatOne(item: RiceItem): Promise<void> {
     phase = "eat";
+    stopChaseAnim(); // 先停追饭循环动画，否则下一拍 ensureChaseAnim 会把吃的片段盖掉
     ensureScene().detach(item);
     const isBowl = item.type === "bowl";
+    const eatName = isBowl ? anims[3] : anims[4];
+    const g0 = geom();
+    // 与上游一致：位置瞬时贴地（保持当前 x 中心）与吃动画并发；此时本来就在地面线上。
+    void pet.moveTo(g0.cx - pet.petSize() / 2, g0.groundPosY, 0);
+    pet.playAnim(eatName, false);
+    const flyMs = await clipMs(eatName);
+    // 等片段真正切到前台再量嘴部（位置已落定，嘴部坐标才准）。
+    await waitPlayStarted(eatName);
     const g = geom();
-    pet.playAnim(isBowl ? anims[3] : anims[4], false);
-    const flyMs = 3200; // 与吃片段的咀嚼节奏对齐的观感值
-    ensureScene().flyToMouth(item, g.cx + MOUTH_DX * g.w * (facing === "right" ? -1 : 1), g.mouthY, flyMs);
-    if (isBowl) window.setTimeout(() => ensureScene().dropEmptyBowl(g.cx, g.mouthY, g.scale), Math.max(0, flyMs - 120));
-    await clipEnd();
+    const mouthX = g.cx + MOUTH_DX * g.w * (facing === "right" ? -1 : 1);
+    const mouthY = g.mouthY;
+    ensureScene().flyToMouth(item, mouthX, mouthY, flyMs);
+    if (isBowl) {
+      window.setTimeout(
+        () => ensureScene().dropEmptyBowl(mouthX, mouthY, g.scale),
+        Math.max(0, flyMs - 120),
+      );
+    }
+    await waitClipEnd(eatName);
     if (!running) return;
 
     eaten += 1;
@@ -189,25 +329,13 @@ export function createBaifanGame(pet: PetGameControl) {
     }, SPAWN_MS);
   }
 
-  /** 追饭期间的看门狗：跑动动画停了就重新拉起（我们直接 loop，防御性兜底）。 */
-  function startSideWatch(): void {
-    stopSideWatch();
-    sideWatch = window.setInterval(() => {
-      if (!running || phase !== "chase") return;
-      pet.playAnim(anims[1], true);
-    }, SIDE_WATCH_MS);
-  }
-
-  function stopSideWatch(): void {
-    if (sideWatch !== 0) window.clearInterval(sideWatch);
-    sideWatch = 0;
-  }
-
-  /** 三阶段：追饭。一段一段地跑，跑到了才做下一个决定。 */
+  /**
+   * 三阶段：追饭（对齐上游 phaseChase）。
+   * 一段一段地跑，跑到了才做下一个决定；追饭动画只在没播/被吃片段替换后拉起一次。
+   */
   async function phaseChase(): Promise<void> {
     phase = "chase";
     startSpawning();
-    startSideWatch();
     pet.say(pickLine(LINES.drop), 2200);
     while (running) {
       const g = geom();
@@ -217,14 +345,15 @@ export function createBaifanGame(pet: PetGameControl) {
         await eatOne(target);
         continue;
       }
+      ensureChaseAnim();
       const goalPx = target !== null ? target.x : patrolGoal(g);
       const speed = target !== null ? RUN_SPEED : RUN_SPEED * PATROL_SPEED_RATIO;
       const distance = Math.abs(goalPx - g.cx);
       if (distance > ARRIVE_PX) {
         facing = goalPx > g.cx ? "right" : "left";
         pet.setFacing(facing);
+        await waitPlayStarted(anims[1]);
         const durationMs = Math.min(TRIP_MAX_MS, Math.max(180, (distance / speed) * 1000));
-        pet.playAnim(anims[1], true);
         await pet.moveTo(goalPx - pet.petSize() / 2, g.groundPosY, durationMs);
         await sleep(80);
       } else {

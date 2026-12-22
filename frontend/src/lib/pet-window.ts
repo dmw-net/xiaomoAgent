@@ -127,6 +127,59 @@ export async function getPetWindowPosition(): Promise<{ x: number; y: number } |
   }
 }
 
+/**
+ * 桌面几何口径（逻辑像素）：
+ * - `scale` 是 Tauri 逻辑像素换算比（物理 / 逻辑，Windows 显示缩放，如 1.75）；
+ * - `screenWidth/screenHeight` 是所在显示器的逻辑尺寸，与设置里的 x/y、LogicalPosition 同空间。
+ *
+ * 页面里 `window.screen.width/height` 是 Chromium 的 CSS 像素（物理 / devicePixelRatio），
+ * 本机 devicePixelRatio≈1.995 而窗口缩放是 1.75：两者差 14%。把 CSS 屏幕当逻辑屏幕用，
+ * 桌宠会被卡在离右下角还差一截的地方，拖到角上松手又被前端 clamp 弹回；CSS 尺寸直接
+ * 套进 Tauri 逻辑几何还会让角色画得比命中盒大 14%，贴边时被屏幕裁掉。几何统一走这里。
+ */
+export type PetDesktopMetrics = {
+  scale: number;
+  screenWidth: number;
+  screenHeight: number;
+};
+
+let cachedDesktopMetrics: PetDesktopMetrics | null = null;
+
+/** 旧壳没有 pet_desktop_metrics：退回旧口径（CSS 像素当逻辑像素），保持老行为。 */
+function fallbackDesktopMetrics(): PetDesktopMetrics {
+  const dpr = (typeof window !== "undefined" && window.devicePixelRatio) || 1;
+  const width = (typeof window !== "undefined" && (window.screen?.width || window.innerWidth)) || 1920;
+  const height = (typeof window !== "undefined" && (window.screen?.height || window.innerHeight)) || 1080;
+  return { scale: dpr, screenWidth: width, screenHeight: height };
+}
+
+/** 拉取并缓存原生桌面几何；轮询/和解/focus 时刷新（换屏、改缩放比例都能跟上）。 */
+export async function refreshPetDesktopMetrics(): Promise<PetDesktopMetrics> {
+  if (isPetRuntime()) {
+    try {
+      const raw = await invoke<Partial<PetDesktopMetrics>>("pet_desktop_metrics");
+      const scale = Number(raw?.scale);
+      const screenWidth = Number(raw?.screenWidth);
+      const screenHeight = Number(raw?.screenHeight);
+      if (
+        Number.isFinite(scale) && scale > 0
+        && Number.isFinite(screenWidth) && screenWidth > 0
+        && Number.isFinite(screenHeight) && screenHeight > 0
+      ) {
+        cachedDesktopMetrics = { scale, screenWidth, screenHeight };
+      }
+    } catch {
+      // 旧壳/浏览器：沿用上次结果或旧口径。
+    }
+  }
+  return cachedDesktopMetrics ?? fallbackDesktopMetrics();
+}
+
+/** 同步读取已缓存的桌面几何（拖拽收尾/甩抛等同步路径用）；未拉取过时给旧口径兜底。 */
+export function petDesktopMetrics(): PetDesktopMetrics {
+  return cachedDesktopMetrics ?? fallbackDesktopMetrics();
+}
+
 export type PetDragRelease = {
   released: boolean;
   /** Rust 已按释放时全局光标和按下偏移算出的最终逻辑坐标；旧壳返回 null。 */

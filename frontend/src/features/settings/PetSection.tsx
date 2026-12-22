@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import ToggleSwitch from "../../components/ToggleSwitch";
-import { describePetShowFailure, hidePetWindow, isPetRuntime, movePetWindow, notifyPetSettingsChanged, resizePetWindow, showPetWindow } from "../../lib/pet-window";
+import { describePetShowFailure, hidePetWindow, isPetRuntime, movePetWindow, notifyPetSettingsChanged, refreshPetDesktopMetrics, resizePetWindow, showPetWindow } from "../../lib/pet-window";
 import { openExternal } from "../../lib/open-external";
 import { bodyToWindowPos, PET_DEFAULT_SKIN, PET_HEIGHT_RATIO, PET_SKINS, petWindowBox } from "../pet/petAssets";
 import type { PetSettings } from "../../types";
@@ -9,13 +9,26 @@ const skin = PET_SKINS[PET_DEFAULT_SKIN];
 const MIN_PET_SIZE = 160;
 const MAX_PET_SIZE = 480;
 
-/** 默认位：桌面模式按屏幕算，内嵌模式按主窗口视口算——两套坐标空间，别混用。 */
-function defaultPosition(size: number, inline: boolean): { x: number; y: number } {
-  const width = inline ? (window.innerWidth || 1920) : (window.screen?.availWidth || window.innerWidth || 1920);
-  const height = inline ? (window.innerHeight || 1080) : (window.screen?.availHeight || window.innerHeight || 1080);
+/**
+ * 默认位：桌面模式按原生上报的逻辑屏幕尺寸算（与存档 x/y、LogicalPosition 同空间），
+ * 内嵌模式按主窗口视口 CSS 像素算——两套坐标空间，别混用。
+ * 不能用 window.screen.width/height 当桌面逻辑屏幕：那是 CSS 像素，DPR 与窗口缩放比
+ * 不等时会比逻辑屏幕小 14%，「回到右下角」会停在离边缘还差一截的位置。
+ */
+async function defaultPosition(size: number, inline: boolean): Promise<{ x: number; y: number }> {
+  let width: number;
+  let height: number;
+  if (inline) {
+    width = window.innerWidth || 1920;
+    height = window.innerHeight || 1080;
+  } else {
+    const metrics = await refreshPetDesktopMetrics();
+    width = metrics.screenWidth;
+    height = metrics.screenHeight;
+  }
   return {
-    x: Math.max(12, width - size - 24),
-    y: Math.max(12, height - Math.round(size * PET_HEIGHT_RATIO) - 24),
+    x: Math.max(0, width - size),
+    y: Math.max(0, height - Math.round(size * PET_HEIGHT_RATIO)),
   };
 }
 
@@ -70,7 +83,14 @@ export default function PetSection({
   const summonDesktopWindow = async (): Promise<string | null> => {
     const saved = pet?.x !== undefined && pet?.y !== undefined ? { x: pet.x, y: pet.y } : null;
     // 存档/默认位都是本体屏幕位置；窗口原点要退掉余量偏移，尺寸走恒定窗口盒。
-    const bodyPos = saved ?? defaultPosition(size, false);
+    // 存档可能来自更大的旧屏幕：按原生逻辑屏幕钳一次，避免窗口开在屏外。
+    const metrics = await refreshPetDesktopMetrics();
+    const bodyPos = saved
+      ? {
+        x: Math.min(Math.max(0, saved.x), Math.max(0, metrics.screenWidth - size)),
+        y: Math.min(Math.max(0, saved.y), Math.max(0, metrics.screenHeight - Math.round(size * PET_HEIGHT_RATIO))),
+      }
+      : await defaultPosition(size, false);
     const box = petWindowBox(size);
     const win = bodyToWindowPos(bodyPos, size);
     const shown = await showPetWindow({
@@ -133,13 +153,15 @@ export default function PetSection({
 
   const resetPosition = async (): Promise<void> => {
     const inline = displayMode === "in-app";
-    const pos = defaultPosition(size, inline);
+    const pos = await defaultPosition(size, inline);
     if (inline) {
       // 内嵌位置也存设置：PetHost 收到快照后 PetView 会移到这个位置。
       await save({ inlineX: pos.x, inlineY: pos.y });
       return;
     }
-    await movePetWindow(pos.x, pos.y);
+    // movePetWindow 收的是窗口左上角；pos 是本体盒坐标，必须先退掉透明余量。
+    const win = bodyToWindowPos(pos, size);
+    await movePetWindow(win.x, win.y);
     await save({ x: pos.x, y: pos.y });
   };
 

@@ -32,6 +32,16 @@ export const TRIP_MAX_MS = 4500;
 export const SIDE_WATCH_MS = 400;
 /** 没发位移时的歇拍（ms）。 */
 export const IDLE_MS = 140;
+/** 起跑前等追饭动画真正开始播放的上限（ms，对齐上游 animLeadMs）。 */
+export const ANIM_LEAD_MS = 300;
+/** 期待片段交接到追饭的预卷提前量（秒，对齐上游 preRollSec）。 */
+export const PRE_ROLL_SEC = 0.35;
+/** 首次拿不到播放进度时的宽限（ms，对齐上游 pollLatencyMs）。 */
+export const POLL_LATENCY_MS = 1000;
+/** 取不到真实片长时，饭飞向嘴边的兜底时长（ms，对齐上游 flyFallbackMs）。 */
+export const FLY_FALLBACK_MS = 5200;
+/** 等片段播完/进度推进的总预算（ms，对齐上游 waitBudgetMs）。 */
+export const WAIT_BUDGET_MS = 30000;
 /** 转身惩罚：身后的饭要乘这个系数才算距离（换向要重开跑步动画）。 */
 export const BACK_TURN_PENALTY = 1.8;
 /** 吃饭气泡时长（ms）。 */

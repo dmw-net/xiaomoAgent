@@ -269,6 +269,7 @@ pub fn run() {
             pet_window_resize,
             pet_window_start_dragging,
             pet_window_position,
+            pet_desktop_metrics,
             pet_window_drag_released,
             pet_window_set_always_on_top,
             pet_window_set_hit,
@@ -1366,6 +1367,41 @@ fn spawn_pet_drag_cursor_thread(app: tauri::AppHandle, epoch: u64) {
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
     });
+}
+
+/// 调用方窗口所在显示器的逻辑几何（与 Tauri LogicalPosition / 设置里的 x/y 同一坐标系）。
+///
+/// 页面侧不能拿 `window.screen.width/height` 当逻辑屏宽：Chromium 的 screen 是 CSS 像素
+/// （物理 / devicePixelRatio），而 Tauri 逻辑像素是物理 / 窗口缩放比。本机实测
+/// devicePixelRatio≈1.995、窗口缩放 1.75，两者差 14%——拿 screen 当边界会把桌宠卡在离
+/// 屏幕右下角还差一截的位置，拖到角上松手又被前端 clamp 弹回。几何口径收口到这里，
+/// 页面只消费同一份逻辑屏幕尺寸。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopMetrics {
+    scale: f64,
+    screen_width: f64,
+    screen_height: f64,
+}
+
+#[tauri::command]
+async fn pet_desktop_metrics(window: tauri::WebviewWindow) -> Result<DesktopMetrics, String> {
+    let scale = window
+        .scale_factor()
+        .map_err(|e| format!("读取窗口缩放比例失败：{e}"))?
+        .max(1.0);
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())
+        .ok_or_else(|| "未找到当前显示器".to_string())?;
+    let size = monitor.size();
+    Ok(DesktopMetrics {
+        scale,
+        screen_width: size.width as f64 / scale,
+        screen_height: size.height as f64 / scale,
+    })
 }
 
 /// 返回桌宠窗口的逻辑坐标。Tauri 的窗口位置是物理像素，设置与前端活动边界使用 DIP。

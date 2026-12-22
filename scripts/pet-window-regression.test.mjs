@@ -141,18 +141,75 @@ assert(
   "所有释放查询点（pointerup/pointercancel/轮询）都要把速度传给收尾",
 );
 
-// ── 启动召唤：存档位置必须按当前屏幕钳制，口径与 PetView 一致 ──
+// ── 坐标口径：逻辑像素（Tauri/存档）≠ CSS 像素（window.screen / 页面布局）──
+// Chromium 的 screen 是 CSS 像素（物理 / devicePixelRatio），Tauri 逻辑像素是物理 /
+// 窗口缩放比。本机实测 DPR≈1.995、窗口缩放 1.75，两者差 14%：拿 screen 当逻辑屏宽会把
+// 桌宠卡在离右下角还差一截的位置（拖到角上松手又被前端 clamp 弹回）；把逻辑几何直接当
+// CSS 用又会让角色画得比命中盒大 14%，贴边时被屏幕裁掉。几何统一走原生 pet_desktop_metrics。
+assert(
+  petShell.includes("fn pet_desktop_metrics") && petShell.includes("screen_width: size.width as f64 / scale")
+    && petShell.includes("screen_height: size.height as f64 / scale"),
+  "壳层须提供 pet_desktop_metrics：把显示器物理尺寸按窗口缩放比换成逻辑像素",
+);
+assert(
+  petWindow.includes('invoke<Partial<PetDesktopMetrics>>("pet_desktop_metrics")')
+    && petWindow.includes("export async function refreshPetDesktopMetrics")
+    && petWindow.includes("export function petDesktopMetrics"),
+  "pet-window 须封装原生桌面几何（逻辑屏幕尺寸 + 缩放比）的拉取与缓存",
+);
+assert(
+  petView.includes("function cssPerLogical(metrics: PetDesktopMetrics)")
+    && petView.includes("metrics.scale / dpr")
+    && petView.includes("function screenSize(metrics: PetDesktopMetrics)"),
+  "PetView 须用 scale / devicePixelRatio 换算 CSS 像素，并用原生逻辑屏幕尺寸做活动边界",
+);
+assert(
+  !petView.includes("const screenWidth = window.screen?.width")
+    && !petView.includes("const screenHeight = window.screen?.height"),
+  "PetView 不得再把 window.screen（CSS 像素）当逻辑屏幕边界",
+);
+assert(
+  petView.includes("refreshPetDesktopMetrics()") && petView.includes("applyMetrics(m)"),
+  "PetView 首载与和解须刷新原生桌面几何（换屏/改缩放比例能跟上）",
+);
+
+// ── 启动召唤：存档位置必须按当前逻辑屏幕钳制，口径与 PetView 一致 ──
 // 换屏/旧分辨率存下的 x/y 直接下发会让窗口开在屏外：页面还没加载，
 // PetView 的自愈 clamp 救不了启动时就在屏外的窗——表现就是「桌宠不显示」。
 assert(!mainEntry.includes("window.screen?.availWidth"), "召唤默认位应与 PetView 同用整屏口径，不能用被任务栏截短的 availWidth");
 assert(!mainEntry.includes("window.screen?.availHeight"), "召唤默认位不应使用 availHeight");
-assert(mainEntry.includes("window.screen?.width"), "召唤默认位应使用整屏宽度");
-assert(mainEntry.includes("Math.min(Math.max(12, savedX)"), "存档 X 必须钳进当前屏幕，防止窗口开在屏外不显示");
-assert(mainEntry.includes("Math.min(Math.max(12, savedY)"), "存档 Y 必须钳进当前屏幕，防止窗口开在屏外不显示");
+assert(
+  mainEntry.includes("refreshPetDesktopMetrics()") && mainEntry.includes("metrics.screenWidth") && mainEntry.includes("metrics.screenHeight"),
+  "召唤默认位须用原生上报的逻辑屏幕尺寸，不能拿 window.screen 的 CSS 像素凑合",
+);
+assert(!mainEntry.includes("const screenWidth = window.screen?.width"), "召唤默认位不得直接使用 window.screen.width（CSS 像素）");
+assert(mainEntry.includes("Math.min(Math.max(0, savedX)"), "存档 X 必须钳进当前屏幕，防止窗口开在屏外不显示");
+assert(mainEntry.includes("Math.min(Math.max(0, savedY)"), "存档 Y 必须钳进当前屏幕，防止窗口开在屏外不显示");
 
-// ── 独立窗活动边界：使用整块屏幕，而不是被任务栏缩短的工作区 ──
-assert(petView.includes("const screenWidth = window.screen?.width"), "桌宠横向活动范围应覆盖完整屏幕宽度");
-assert(petView.includes("const screenHeight = window.screen?.height"), "桌宠纵向活动范围应覆盖完整屏幕高度");
+// 「回到右下角」必须真的贴角色本体盒，而不是停在透明余量/24px 安全边内。
+assert(
+  petView.includes("x: Math.max(0, bounds.width - size)") && petView.includes("y: Math.max(0, bounds.height - petHeight)"),
+  "PetView 默认位/回到右下角应贴屏幕边缘",
+);
+assert(
+  petSection.includes("refreshPetDesktopMetrics()") && petSection.includes("metrics.screenWidth") && petSection.includes("metrics.screenHeight")
+    && !petSection.includes("window.screen?.width") && !petSection.includes("window.screen?.height")
+    && !petSection.includes("window.screen?.availWidth") && !petSection.includes("window.screen?.availHeight"),
+  "设置页回到右下角须用原生逻辑屏幕尺寸，不能用 window.screen 的 CSS 像素或 availWidth/availHeight",
+);
+assert(
+  petSection.includes("x: Math.max(0, width - size)")
+    && petSection.includes("y: Math.max(0, height - Math.round(size * PET_HEIGHT_RATIO))"),
+  "设置页回到右下角应贴边，不再留 12/24px",
+);
+assert(
+  petSection.includes("const win = bodyToWindowPos(pos, size)")
+    && petSection.includes("movePetWindow(win.x, win.y)"),
+  "设置页移动桌宠必须把本体坐标换算成窗口坐标，否则透明余量会让整只偏出右下角",
+);
+
+// ── 独立窗活动边界：原生逻辑整屏，而不是被任务栏缩短的工作区或 CSS 像素屏 ──
+assert(petView.includes("screenSize(metricsRef.current)"), "桌宠活动边界应读原生逻辑屏幕尺寸");
 assert(!petView.includes("window.screen?.availWidth"), "右侧任务栏不应缩短桌宠的横向活动范围");
 assert(!petView.includes("window.screen?.availHeight"), "底部任务栏不应缩短桌宠的纵向活动范围");
 assert(petView.includes("e.screenX - d.startScreenX"), "独立桌宠拖拽应使用屏幕坐标差，不能从异步窗口位置反推指针位置");
@@ -212,8 +269,8 @@ assert(
 // ── 和解函数：四路信号的唯一汇合点 ──
 const reconcileStart = petView.indexOf("const reconcileFromServer = useCallback");
 assert(reconcileStart >= 0, "PetView 应有 reconcileFromServer 和解函数");
-const reconcileEnd = petView.indexOf("}, [applyPos, inline, pushHitRect]);", reconcileStart);
-assert(reconcileEnd > reconcileStart, "reconcileFromServer 应存在且依赖数组保持 [applyPos, inline, pushHitRect]");
+const reconcileEnd = petView.indexOf("}, [applyMetrics, applyPos, inline, pushHitRect]);", reconcileStart);
+assert(reconcileEnd > reconcileStart, "reconcileFromServer 应存在且依赖数组保持 [applyMetrics, applyPos, inline, pushHitRect]");
 const reconcile = petView.slice(reconcileStart, reconcileEnd);
 
 assert(reconcile.includes("settingsApi.fetchSettings()"), "和解必须从服务端拉同一份快照");
@@ -224,12 +281,14 @@ assert(
     + "resize 监听把它缩回去就是场地当场坍塌",
 );
 assert(
-  reconcile.includes("window.innerWidth !== box.w || window.innerHeight !== box.h"),
-  "窗口尺寸没差就不发 set_size：同尺寸 set_size 也会触发 resize 事件，放开就是 250ms 一次的拉库打转；尺寸口径用原版大窗盒",
+  reconcile.includes("const expectedW = box.w * css") && reconcile.includes("Math.abs(window.innerWidth - expectedW)")
+    && reconcile.includes("Math.abs(window.innerHeight - expectedH)"),
+  "窗口尺寸比对必须把逻辑窗口盒换算成 CSS 像素（box.w * cssPerLogical）：直接拿 innerWidth 和 box.w 比会永远不等，把和解变成 250ms 一次的 resize 死循环",
 );
 assert(
-  reconcile.includes("clampPosition(posRef.current.x, posRef.current.y, pet.size, screenSize())"),
-  "和解必须把位置钳回当前屏幕：分辨率切换不产生事件，旧分辨率存的位置会开在屏外",
+  reconcile.includes("clampPosition(posRef.current.x, posRef.current.y, pet.size, bounds)")
+    && reconcile.includes("const bounds = screenSize(metricsRef.current)"),
+  "和解必须把位置钳回当前逻辑屏幕：分辨率切换不产生事件，旧分辨率存的位置会开在屏外",
 );
 assert(
   reconcile.includes("void hidePetWindow()"),
@@ -269,7 +328,12 @@ assert(petCss.includes("overflow: hidden"), "pet-bubble 应有 overflow: hidden 
 // ── 独立窗按 WebView 实际 CSS 视口适配 ──
 // Windows 高缩放/旧窗口状态下，Tauri 几何和 WebView CSS 视口可能暂时不同。
 // 角色、命中区和气泡须共用受限体型；内嵌桌宠继续使用设置体型。
-assert(petView.includes('"--pet-preferred-size": `${settings.size}px`'), "桌宠应把设置体型作为首选体型");
+assert(petView.includes('"--pet-preferred-size": `${inline ? settings.size : settings.size * css}px`'), "桌宠应把设置体型作为首选体型，独立窗须换算到 CSS 像素");
+assert(
+  petView.includes('"--pet-offset-x": `${gameOn ? pos.x : winBox.offsetX * css}px`')
+    && petView.includes('"--pet-offset-y": `${gameOn ? pos.y : winBox.offsetY * css}px`'),
+  "独立窗本体偏移须乘 cssPerLogical 落到 CSS 像素；吃白饭游戏期窗口固定、用 pos 当场地内偏移",
+);
 assert(petView.includes('"--pet-height-ratio": String(PET_HEIGHT_RATIO)'), "独立窗缩放应使用桌宠实际高宽比");
 assert(petView.includes('inline ? " is-inline" : " is-window"'), "独立桌面窗应使用独立适配样式");
 assert(
@@ -518,8 +582,9 @@ for (const command of commands) {
     "主菜单右侧空间不足须翻到宠物左侧，不能停在窗口中心",
   );
   assert(
-    petView.includes("function windowVisibleRect") && petView.includes("windowVisibleRect(pos, settings.size)"),
-    "独立窗菜单须 clamp 到「窗口 ∩ 屏幕」可见区——贴边时窗口左上角在屏外，只 clamp 进窗口会被 OS 裁",
+    petView.includes("function windowVisibleRect") && petView.includes("windowVisibleRect(pos, settings.size, metrics)")
+      && petView.includes("const sw = metrics.screenWidth * css") && petView.includes("const winX = win.x * css"),
+    "独立窗菜单须 clamp 到「窗口 ∩ 屏幕」可见区，且窗口位置与屏幕尺寸统一换算到 CSS 像素再算",
   );
   // 菜单限高必须按可见区（clamp.h - 16，对齐 dsh-pet mount.ts），不能按窗口高度：
   // 大窗模型贴屏幕底边时窗口下半在屏外，CSS max-height:100%（窗口高）会让菜单撑满、
@@ -533,7 +598,9 @@ for (const command of commands) {
     "主菜单 + 两级飞出面板都要按可见区限高，贴边时底部项可滚动而非被裁",
   );
   assert(
-    petView.includes("const petLeft = inline ? pos.x : box.offsetX"),
+    petView.includes("const petLeft = inline ? pos.x : box.offsetX * css")
+      && petView.includes("const petTop = inline ? pos.y : box.offsetY * css")
+      && petView.includes("const petW = inline ? settings.size : settings.size * css"),
     "独立窗菜单锚点须取本体在恒定窗口内的固定偏移（原版模型），窗口不挪动",
   );
 }
@@ -590,6 +657,75 @@ for (const command of commands) {
   assert(
     petSection.includes("autoWalk") && petSection.includes("save({ autoWalk: next })"),
     "设置页须有独立的自动走位开关并能保存",
+  );
+}
+
+// ── 吃白饭场地：必须整块钳进屏幕，不能在贴边时扩到屏幕外 ──
+// 桌宠平时可以停在屏幕右下角；开饭时场地按「宠物当前位置向右下扩」若不做屏幕钳制，
+// 窗口会整块落到屏幕外——点「吃白饭」后宠物直接追着地面跑出屏幕底部。
+assert(
+  petView.includes("const growH = Math.max(120, Math.min(420, Math.floor(bounds.height - bodyH)))")
+    && petView.includes("Math.min(Math.max(0, bodyPos.x), Math.max(0, bounds.width - gw))")
+    && petView.includes("Math.min(Math.max(0, bodyPos.y), Math.max(0, bounds.height - gh))"),
+  "吃白饭场地须按原生逻辑屏幕钳进可视范围，并限制场地高度不超出屏幕",
+);
+assert(
+  petView.includes("x: gameOriginRef.current.x + posRef.current.x / css")
+    && !petView.includes("windowToBodyPos(winLogical"),
+  "游戏收场须把场地内的 CSS 坐标直接换回本体屏幕位置（场地原点 + 窗内偏移），不能再叠加一次窗口余量偏移",
+);
+
+// ── 吃白饭：对齐上游 dsh-pet show.ts 的演出节奏与相位 ──
+{
+  const gameSrc = readFileSync("frontend/src/features/pet/baifan/game.ts", "utf8");
+  const sceneSrc = readFileSync("frontend/src/features/pet/baifan/scene.ts", "utf8");
+  assert(
+    !gameSrc.includes("sideWatch") && !gameSrc.includes("SIDE_WATCH_MS"),
+    "追饭动画不得用 400ms 看门狗无条件重播——每 400ms 重放会把跑步片段卡在开头几帧",
+  );
+  assert(
+    gameSrc.includes("function ensureChaseAnim") && gameSrc.includes("if (sideActive) return;"),
+    "追饭循环动画只在未播/被吃片段替换后拉起一次（对齐上游 ensureSide 的 active 守卫）",
+  );
+  assert(
+    gameSrc.includes("pet.playAnim(anims[2], false)") && gameSrc.includes("await keepWarm(anims[2])"),
+    "期待阶段须只播一遍并等到尾段（预卷交接）再进追饭，不能开循环后立刻跳过期待片段",
+  );
+  assert(
+    gameSrc.includes("pet.playAnim(anims[0], false)") && gameSrc.includes("await sleep(PREP_MS)")
+      && gameSrc.includes("await pet.moveTo(targetPx - pet.petSize() / 2, g.groundPosY, TRAVEL_MS)"),
+    "跑到底须先播动画、蓄力 PREP_MS 后直接滑行 TRAVEL_MS（对齐上游 phaseWalk），不能等整段播完再额外睡",
+  );
+  assert(
+    gameSrc.includes("async function clipMs") && gameSrc.includes("const flyMs = await clipMs(eatName)"),
+    "吃饭飞行时长须取真实片长（clipMs，对齐上游），不能写死 3200ms 与咀嚼节奏脱节",
+  );
+  assert(
+    petView.includes("progress: clipProgress") && petView.includes("const clipProgress = useCallback"),
+    "PetView 须向游戏注入当前片段进度（真实片长/预卷交接/动画开播判断）",
+  );
+  assert(
+    petView.includes('animateTo({ x, y }, ms, resolve, "linear")') && petView.includes('easing === "linear" ? p'),
+    "追饭位移须用恒速线性插值（对齐上游 line 位移），不能每段 ease-in-out 加减速",
+  );
+  assert(
+    gameSrc.includes("void pet.moveTo(g0.cx - pet.petSize() / 2, g0.groundPosY, 0)")
+      && gameSrc.includes("await waitClipEnd(eatName)"),
+    "吃之前须与上游一致：位置瞬时贴地并与吃动画并发，等片段真实播完再计分",
+  );
+  assert(
+    petView.includes("if (gameActiveRef.current) {")
+      && petView.includes("left: next.x / field.w")
+      && petView.includes("const win = bodyToWindowPos(next, size);"),
+    "吃白饭游戏期不得移动窗口（否则米饭层/气泡跟着窗口平移，宠物在画面里追不上饭）：只在场地内更新 pos 偏移，并按宠物位置节流上报命中盒（透明区穿透）",
+  );
+  assert(
+    gameSrc.includes("ensureScene().dropEmptyBowl(mouthX, mouthY, g.scale)"),
+    "空碗须从嘴部位置掉落（mouthX），不是宠物盒中心",
+  );
+  assert(
+    sceneSrc.includes("plus.animate(") && sceneSrc.includes("translate(-50%,-132%) scale(1)"),
+    "分数气泡的 +1 角标须单独弹一下、整体上浮幅度对齐上游（-132%）",
   );
 }
 

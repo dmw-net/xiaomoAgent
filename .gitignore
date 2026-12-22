@@ -39,6 +39,13 @@ graft/
 .gstack/
 .workbuddy/
 .workbuddy-screens/
+.workbuddy-ai/
+
+# 本地签名密钥备份与打出的安装包（绝不能被提交/推送）
+xiaomo-key-backup/
+xiaomo-key-backup.zip
+小茉_*-setup.exe
+小茉_*-setup.exe.sig
 
 # 未入库的本地文档与验收截图
 AGENTS.md

@@ -235,13 +235,23 @@ export function createScene(layer: HTMLDivElement, toastEl: HTMLDivElement) {
     layer.appendChild(div);
     div.animate(
       [
-        { transform: "translate(-50%,-100%) scale(.55)", opacity: 1 },
+        { transform: "translate(-50%,-100%) scale(.55)", opacity: 0 },
         { transform: "translate(-50%,-100%) scale(1.16)", opacity: 1, offset: 0.26 },
         { transform: "translate(-50%,-100%) scale(1)", opacity: 1, offset: 0.5 },
         { transform: "translate(-50%,-100%) scale(1)", opacity: 1, offset: 0.78 },
-        { transform: "translate(-50%,-232%) scale(1)", opacity: 0, offset: 1 },
+        { transform: "translate(-50%,-132%) scale(1)", opacity: 0, offset: 1 },
       ],
       { duration: 1300, easing: "ease-out", fill: "forwards" },
+    );
+    // 「+1」角标单独弹一下（对齐上游 popScore）：从数字旁冒出来再上浮淡出。
+    plus.animate(
+      [
+        { opacity: 0, transform: "translateY(6px) scale(.8)" },
+        { opacity: 1, transform: "translateY(-4px) scale(1)", offset: 0.25 },
+        { opacity: 1, transform: "translateY(-10px) scale(1)", offset: 0.7 },
+        { opacity: 0, transform: "translateY(-18px) scale(1)" },
+      ],
+      { duration: 1000, easing: "ease-out", fill: "forwards" },
     );
     window.setTimeout(() => div.remove(), 1350);
   }

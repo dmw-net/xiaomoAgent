@@ -132,6 +132,10 @@
  * React 起来后 lib/wallpaper.ts 会接管重建（window.__applyWallpaper），
  * 这段只负责把首屏那层画出来，逻辑保持一份极简副本。 */
 (function(){
+  // 桌宠独立窗（#/pet）是透明宠物层：壁纸与玻璃只属于主界面。
+  // 同一份 index.html 也承载 /#/pet，这里不拦的话首帧就会把全屏 #wp-layer
+  // 铺进宠物窗，透明窗变成一整块不透明的壁纸矩形（且宠物窗不监听壁纸事件，关掉也残留）。
+  if (location.hash.indexOf("#/pet") === 0) return;
   var WPKEY = "xiaomo.wallpaper";
   var PRESETS = ["starry"];
   // 与主题脚本里的同名判断同一套语义（两个 IIFE 不共享作用域，各留一份极简副本）

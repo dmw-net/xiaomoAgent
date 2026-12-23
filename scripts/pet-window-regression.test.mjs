@@ -748,6 +748,24 @@ assert(
   );
 }
 
+// ── 桌宠窗透明：壁纸/玻璃只属于主界面，不得铺进 #/pet ──
+// 同一份 index.html 也承载桌宠独立窗：首帧壁纸引导脚本若不排除 #/pet，会把全屏
+// #wp-layer 铺进透明宠物窗，窗口盒变成一整块不透明壁纸（且宠物窗不监听壁纸事件，
+// 主界面关掉壁纸后这块底板仍残留）。main.tsx 的宠物分支再兜底清一次残留层。
+{
+  const indexHtml = readFileSync("frontend/index.html", "utf8");
+  assert(
+    indexHtml.includes('location.hash.indexOf("#/pet") === 0) return;'),
+    "index.html 壁纸引导脚本须对 #/pet 提前返回：否则首帧把 #wp-layer 铺进桌宠透明窗",
+  );
+  assert(
+    mainEntry.includes('document.getElementById("wp-layer")?.remove()')
+      && mainEntry.includes('petRoot.removeAttribute("data-wallpaper")')
+      && mainEntry.includes('petRoot.removeAttribute("data-glass")'),
+    "桌宠分支须兜底移除壁纸层与 data-wallpaper / data-glass，宠物层保持透明",
+  );
+}
+
 console.log("pet-window-regression: 全部断言通过（桌面宠物窗口同步自愈结构在位）");
 
 

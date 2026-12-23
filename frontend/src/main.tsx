@@ -22,6 +22,16 @@ const isPetWindow = location.hash.startsWith("#/pet");
 if (isPetWindow) {
   // 首帧前就把 body 标成宠物层，避免 WebView 先用白底闪一下。
   document.body.dataset.pet = "1";
+  // 兜底：引导脚本已按 #/pet 跳过壁纸，这里再清一次残留的壁纸层与玻璃属性，
+  // 保证宠物窗任何加载路径下都保持透明（壁纸不能铺进宠物层）。
+  document.getElementById("wp-layer")?.remove();
+  const petRoot = document.documentElement;
+  petRoot.removeAttribute("data-wallpaper");
+  petRoot.removeAttribute("data-glass");
+  petRoot.style.removeProperty("--wp-tint");
+  for (const name of ["--wp-glass-wash", "--wp-glass-chrome", "--wp-glass-card", "--wp-glass-modal"]) {
+    petRoot.style.removeProperty(name);
+  }
 }
 if (!isPetWindow) {
   migrateAppearancePrefs();

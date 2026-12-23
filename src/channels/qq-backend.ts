@@ -76,7 +76,7 @@ export function saveQQBackendForContact(contactId: string, backend: QQBackend): 
   persistContactBackends();
 }
 
-/** 当前是否至少有一位联系人（或默认值）在使用某个后端；NapCat 自启动/重启用。 */
+/** 当前是否至少有一位联系人（或默认值）在使用某个后端。 */
 export function qqUsesBackend(backend: QQBackend): boolean {
   if (effectiveBackend === backend) return true;
   hydrateContactBackends();

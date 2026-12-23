@@ -27,10 +27,9 @@ import { pruneModelCalls } from "./core/logs.ts";
 import { purgeExpiredMediaTrash, reconcileAssets } from "./media/media.ts";
 import { migrateMediaLayout } from "./media/media-layout.ts";
 import { recoverInterruptedImport } from "./core/data-transfer.ts";
-import { DEFAULT_CONTACT_ID, ensureDefaultContact, listContacts, migrateToolPresets } from "./chat/contacts.ts";
+import { DEFAULT_CONTACT_ID, ensureDefaultContact, migrateToolPresets } from "./chat/contacts.ts";
 import { wechat } from "./channels/wechat.ts";
-import { qq, qqBackendFor } from "./channels/qq.ts";
-import { autostartNapcatIfInstalled } from "./channels/napcat.ts";
+import { qq } from "./channels/qq.ts";
 import { ensureDefaultConversations } from "./chat/conversations.ts";
 import { startOutboundLoop, stopOutboundLoop } from "./channels/outbound.ts";
 import { STATIC_TOOL_NAMES, toolPoolDiagnostics } from "./mind/tools.ts";
@@ -98,9 +97,6 @@ function beginDuty(): void {
   // QQ 通道同理：只有当家进程连网关。两个进程各连一遍，
   // 同一条用户消息会被投递两次（官方按会话推事件，不去重）。
   qq.startAll();
-  // 托管 NapCat 只服务于实际走 OneBot 的联系人。全局默认值不能替代联系人级
-  // 覆盖判断：全局仍是 onebot、但所有联系人都改成 official 时不该无端拉起。
-  autostartNapcatIfInstalled(listContacts().some((contact) => qqBackendFor(contact.id) === "onebot"));
   if (maintenanceTimer === null) {
     maintenance();
     maintenanceTimer = setInterval(maintenance, MAINTENANCE_MS);

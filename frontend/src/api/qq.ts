@@ -73,31 +73,15 @@ export function setQQBackend(backend: "official" | "onebot", contactId?: string)
   return postJson("/api/qq/backend", contactId ? { backend, contactId } : { backend });
 }
 
-/** 探测 OneBot 协议端并读出它当前登录的账号（绑定入口用：头像 + 昵称 + 一键绑定）。 */
-export type OneBotLoginInfo = { reachable: boolean; userId: string; nickname: string; error: string };
+/** 探测 OneBot 协议端并读出它当前登录的账号（绑定入口用：头像 + 昵称 + 一键绑定）。
+ *  reason 是失败分级，界面据此给「照着修」的具体建议；连上时为 "ok"。 */
+export type OneBotLoginInfo = {
+  reachable: boolean; userId: string; nickname: string; error: string;
+  reason: "ok" | "empty_addr" | "bad_addr" | "refused" | "timeout" | "dns"
+    | "network" | "unauthorized" | "not_found" | "http_error" | "bad_response" | "not_logged_in";
+};
 export function fetchOneBotStatus(): Promise<OneBotLoginInfo> {
   return getJson("/api/qq/onebot/status");
-}
-
-/** 小茉托管的 NapCat 状态（一键安装/启动的轮询源）。 */
-export type NapcatStatus = {
-  installed: boolean; running: boolean; loggedIn: boolean;
-  /** 启动小茉时是否允许自动恢复；以及是否已经记住过登录账号。 */
-  autoStart: boolean; rememberedLogin: boolean;
-  phase: string; qrUrl: string; uin: string; nickname: string; error: string;
-};
-export function fetchNapcatStatus(): Promise<NapcatStatus> {
-  return getJson("/api/qq/napcat");
-}
-/** 安装 / 启动 / 切换登录 QQ。前两项较慢，切换会重启 NapCat 并等新二维码。
- *  这些动作天然慢，必须放宽前端 10 秒默认超时，否则按钮永远"请求超时"。 */
-export function napcatAction(action: "install" | "start" | "relogin"): Promise<{ ok: boolean; error: string; needsQr?: boolean }> {
-  return postJson("/api/qq/napcat", { action }, 240_000);
-}
-
-/** 持久化“随小茉自动恢复”开关；不会立刻启停 NapCat。 */
-export function setNapcatAutoStart(enabled: boolean): Promise<{ ok: boolean; autoStart: boolean; error: string }> {
-  return postJson("/api/qq/napcat", { action: "set-autostart", enabled });
 }
 
 /** 协议端连接设置：HTTP 出站地址 / forward WS / 令牌（令牌不回传，只有 hasToken）。 */

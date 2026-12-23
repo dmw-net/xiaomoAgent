@@ -1,8 +1,8 @@
 // ── QQ 通道：OneBot v11 协议端后端（第三方可选项）─────────────────
 //
 // 与官方 Bot API 后端（qq.ts）平级的可插拔实现。走 OneBot v11 标准协议，
-// 对接 NapCat / go-cqhttp / LLOneBot 等协议端：真实 QQ 号在协议端扫码登录，
-// xiaomo 这边不碰 AppID/AppSecret，也不做 C2C/群 intent 的开通申请。
+// 对接任意兼容 OneBot v11 的协议端（用户自备、手填地址）：真实 QQ 号在协议端扫码登录，
+// xiaomo 这边不碰 AppID/AppSecret，也不做 C2C/群 intent 的开通申请，不托管协议端。
 //
 // 为什么单独一个后端而不是塞进 qq.ts：
 //   - 官方 Bot「绑定一个 Bot 账号」与 OneBot「挂一个真实 QQ 号」是两种凭据模型，
@@ -502,6 +502,64 @@ export async function obMaterializeMedia(message: unknown): Promise<{ urls: stri
   return { urls, meta };
 }
 
+/** 探测失败的分级原因：界面据此给「照着修」的具体建议，不甩原始 fetch failed。 */
+export type OneBotProbeReason =
+  | "ok"
+  | "empty_addr"
+  | "bad_addr"
+  | "refused"
+  | "timeout"
+  | "dns"
+  | "network"
+  | "unauthorized"
+  | "not_found"
+  | "http_error"
+  | "bad_response"
+  | "not_logged_in";
+
+/** 每个分级原因对应的一句人话（不剥洋葱，直接告诉用户哪里不对）。 */
+export const ONEBOT_REASON_TEXT: Record<OneBotProbeReason, string> = {
+  ok: "",
+  empty_addr: "还没填发件 HTTP 地址，填好后点「保存并连接」",
+  bad_addr: "HTTP 地址格式不对，应以 http:// 或 https:// 开头（如 http://127.0.0.1:3000）",
+  refused: "连不上这个端口：协议端没启动，或 HTTP 服务端口不对",
+  timeout: "连接超时：协议端响应很慢，或地址不通",
+  dns: "找不到这个主机名：检查地址拼写（本机请用 127.0.0.1）",
+  network: "连不上协议端：确认协议端已启动、地址与端口正确",
+  unauthorized: "令牌不对：协议端开了 access_token，小茉这边要填一样的",
+  not_found: "这个端口上没有 OneBot HTTP 服务：可能填成了 WebUI 或 WS 端口",
+  http_error: "协议端返回了错误状态码，服务在跑但接口异常",
+  bad_response: "地址有响应，但不像 OneBot 协议端：确认填的是 HTTP API 地址",
+  not_logged_in: "协议端已连通，但还没登录 QQ：先在协议端扫码登录",
+};
+
+/** 纯函数：从探测失败的底层信号推分级原因，供 onebotLoginInfo 与回归测试共用。 */
+export function oneBotFailureReason(signal: {
+  httpBase: string;
+  status?: number;
+  retcode?: number;
+  cause?: string;
+  body?: string;
+}): Exclude<OneBotProbeReason, "ok"> {
+  const base = signal.httpBase.trim();
+  if (base === "") return "empty_addr";
+  if (!/^https?:\/\//i.test(base)) return "bad_addr";
+  const status = signal.status;
+  const retcode = signal.retcode;
+  if (status === 401 || status === 403 || retcode === 1404 || retcode === 401 || retcode === 403) return "unauthorized";
+  if (status === 404) return "not_found";
+  if (status !== undefined && status >= 400) return "http_error";
+  const cause = (signal.cause ?? "").toLowerCase();
+  if (cause.includes("econnrefused") || cause.includes("econnreset") || cause.includes("und_err_socket")
+    || cause.includes("socket hang up") || cause.includes("refused")) return "refused";
+  if (cause.includes("timeout") || cause.includes("timedout") || cause.includes("aborted")) return "timeout";
+  if (cause.includes("enotfound") || cause.includes("eai_again") || cause.includes("dns")) return "dns";
+  if ((signal.body ?? "") !== "") return "bad_response";
+  // Node fetch 对 TCP 层失败统一报 "fetch failed"，也是连不上地址/端口，别甩给用户。
+  if (cause.includes("fetch failed")) return "refused";
+  return "network";
+}
+
 export type OneBotLoginInfo = {
   /** 协议端是否连得上（HTTP API 可用且应答正常）。 */
   reachable: boolean;
@@ -510,31 +568,57 @@ export type OneBotLoginInfo = {
   nickname: string;
   /** 连不上时的人类可读原因（给绑定入口的引导文案用）。 */
   error: string;
+  /** 失败分级，界面据此给具体修复建议；连上时为 "ok"。 */
+  reason: OneBotProbeReason;
 };
 
 /** 探测协议端并读出它当前登录的账号：绑定入口靠它把「手填 QQ 号」升级成「确认绑定」。
- *  不抛错——连不上也是合法状态，error 里带原因。
- *  obAction 回的是完整信封（{status,retcode,data,echo}），账号字段必须进 data 里读；
- *  直接在信封上读 user_id 会读出空号——HTTP 通着也会被判成「没连上」。 */
+ *  不抛错——连不上也是合法状态，reason 分级 + error 给可读修复建议。
+ *  信封是 {status,retcode,data,echo}，账号字段必须进 data 里读；直接在信封上读 user_id
+ *  会读出空号——HTTP 通着也会被判成「没连上」。 */
 export async function onebotLoginInfo(): Promise<OneBotLoginInfo> {
+  const base = obSettings.httpBase.trim();
+  const fail = (reason: Exclude<OneBotProbeReason, "ok">): OneBotLoginInfo => ({
+    reachable: false, userId: "", nickname: "", reason, error: ONEBOT_REASON_TEXT[reason],
+  });
+  if (base === "" || !/^https?:\/\//i.test(base)) return fail(oneBotFailureReason({ httpBase: base }));
+
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (obSettings.token !== "") headers["authorization"] = `Bearer ${obSettings.token}`;
+  let status: number | undefined;
+  let body = "";
+  let cause = "";
   try {
-    const envelope = await obAction("get_login_info", {});
-    const login = (envelope.data !== null && typeof envelope.data === "object"
-      ? envelope.data : envelope) as Record<string, unknown>;
-    return {
-      reachable: true,
-      userId: asText(login.user_id ?? login.userId),
-      nickname: asText(login.nickname),
-      error: "",
-    };
+    const response = await fetch(`${base}/get_login_info`, {
+      method: "POST", headers, body: "{}", signal: AbortSignal.timeout(5000),
+    });
+    status = response.status;
+    body = await response.text().catch(() => "");
   } catch (error) {
-    return {
-      reachable: false,
-      userId: "",
-      nickname: "",
-      error: error instanceof Error ? error.message : String(error),
-    };
+    // Node fetch 的网络原因挂在 cause 上，可能是 Error 也可能是带 code 的普通对象（如 ECONNREFUSED）。
+    const errCause = error instanceof Error ? (error.cause as { code?: unknown; message?: unknown } | undefined) : undefined;
+    cause = [
+      error instanceof Error ? error.message : String(error),
+      errCause?.code ?? "",
+      errCause?.message ?? "",
+    ].join(" ");
+    return fail(oneBotFailureReason({ httpBase: base, cause }));
   }
+  let data: Record<string, unknown> = {};
+  let parsed = true;
+  try { data = body === "" ? {} : JSON.parse(body) as Record<string, unknown>; } catch { parsed = false; }
+  // 200 但返回 HTML / 非 OneBot 信封（比如填成了 WebUI 地址）→ 不像协议端，别误报「没登录」。
+  if (!parsed || (data.status === undefined && data.retcode === undefined && data.user_id === undefined)) {
+    return fail(oneBotFailureReason({ httpBase: base, status, body: body || "non-onebot" }));
+  }
+  const retcode = data.retcode !== undefined ? Number(data.retcode) : undefined;
+  const rejected = (status !== undefined && status >= 400) || Number(data.status ?? 0) === 660 || (retcode !== undefined && retcode !== 0);
+  if (rejected) return fail(oneBotFailureReason({ httpBase: base, status, retcode, body }));
+  const login = (data.data !== null && typeof data.data === "object"
+    ? data.data : data) as Record<string, unknown>;
+  const userId = asText(login.user_id ?? login.userId);
+  if (userId === "") return fail("not_logged_in");
+  return { reachable: true, userId, nickname: asText(login.nickname), reason: "ok", error: "" };
 }
 
 /** OneBot v11 后端：出站走协议端 HTTP API，入站靠它推 forward websocket 事件。 */

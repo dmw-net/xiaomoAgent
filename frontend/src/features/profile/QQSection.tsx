@@ -49,14 +49,6 @@ export function QQSection({ contactId }: { contactId: string }): JSX.Element {
   const [obWsAddr, setObWsAddr] = useState("");
   const [obAddrBusy, setObAddrBusy] = useState(false);
   const [obAddrNote, setObAddrNote] = useState("");
-  /** 小茉托管的 NapCat：一键安装/启动/登录的状态源与动作入口。 */
-  const [napcat, setNapcat] = useState<qqApi.NapcatStatus | null>(null);
-  const [napcatBusy, setNapcatBusy] = useState<"install" | "start" | "relogin" | null>(null);
-  const [napcatAutoBusy, setNapcatAutoBusy] = useState(false);
-  const [napcatNote, setNapcatNote] = useState("");
-  const [napcatQr, setNapcatQr] = useState("");
-  const [napcatProbeTick, setNapcatProbeTick] = useState(0);
-  const [confirmSwitchQq, setConfirmSwitchQq] = useState(false);
   /** 渠道切换确认框：只影响当前联系人，但会立刻改变收发路径，仍需明确确认。 */
   const [confirmBackend, setConfirmBackend] = useState<"official" | "onebot" | null>(null);
   const [appId, setAppId] = useState("");
@@ -134,67 +126,13 @@ export function QQSection({ contactId }: { contactId: string }): JSX.Element {
     }
   };
 
-  /** 托管 NapCat 的状态轮询：只在 OneBot 渠道、且还没登录完成时转；登录成功即停。
-   *  napcatProbeTick 用来在切换 QQ 后重新打开轮询，等新二维码和新账号出现。 */
-  useEffect(() => {
-    if (backend !== "onebot") return;
-    let cancelled = false;
-    let timer: ReturnType<typeof setInterval> | null = null;
-    const probeNapcat = async (): Promise<void> => {
-      try {
-        const s = await qqApi.fetchNapcatStatus();
-        if (cancelled) return;
-        setNapcat(s);
-        setNapcatQr((prev) => (s.loggedIn ? "" : (s.qrUrl !== "" ? s.qrUrl : prev)));
-        if (s.loggedIn) {
-          setNapcatNote("");
-          setProbeTick((t) => t + 1);
-          if (timer !== null) { clearInterval(timer); timer = null; }
-        }
-      } catch { /* 状态拿不到就下一轮再说 */ }
-    };
-    void probeNapcat();
-    timer = setInterval(() => { void probeNapcat(); }, 4000);
-    return () => { cancelled = true; if (timer !== null) clearInterval(timer); };
-  }, [backend, napcatProbeTick]);
-
-  /** 一键安装 / 一键启动：动作是长请求，期间锁按钮，结束把状态轮询立刻拉一把。 */
-  const runNapcat = async (action: "install" | "start" | "relogin"): Promise<void> => {
-    if (napcatBusy !== null) return;
-    setNapcatBusy(action); setNapcatNote("");
-    if (action === "relogin") {
-      setNapcat(null);
-      setNapcatQr("");
-      setObStatus(null);
-      setNapcatNote("正在退出当前 QQ 并重启 NapCat…");
-    }
-    try {
-      const r = await qqApi.napcatAction(action);
-      if (!alive.current) return;
-      if (!r.ok) setNapcatNote(r.error);
-      else if (r.needsQr === true) {
-        setNapcatNote(action === "relogin"
-          ? "正在重启 NapCat，用手机 QQ 扫码登录新的账号。"
-          : "NapCat 已启动，用手机 QQ 扫下面的二维码登录（下次启动自动登录，不用再扫）");
-      } else {
-        setNapcatNote(action === "install" ? "安装完成，正在启动…" : "NapCat 已就绪");
-      }
-      setProbeTick((t) => t + 1);
-      setNapcatProbeTick((t) => t + 1);
-    } catch (e: unknown) {
-      setNapcatNote(e instanceof Error ? e.message : String(e));
-    } finally {
-      if (alive.current) setNapcatBusy(null);
-    }
-  };
-
   /** 保存协议端地址并立刻重连探测：面板上的「保存并连接」。出站（HTTP）与收件（forward WS）一起存。 */
   const connectOneBot = async (): Promise<void> => {
     if (obAddrBusy) return;
     setObAddrBusy(true); setObAddrNote("");
     try {
       await qqApi.saveOneBotSettings({ httpBase: obAddr.trim(), wsUrl: obWsAddr.trim() });
-      setObAddrNote("已保存，正在重连…");
+      setObAddrNote("地址已记住，正在探测…");
       setObStatus(null);
       setProbeTick((t) => t + 1);
     } catch (e: unknown) {
@@ -204,164 +142,61 @@ export function QQSection({ contactId }: { contactId: string }): JSX.Element {
     }
   };
 
-  /** 自动恢复是持久偏好：只改下次启动行为，不在当前进程里偷偷启停。 */
-  const setNapcatAuto = async (next: boolean): Promise<void> => {
-    if (napcatAutoBusy) return;
-    setNapcatAutoBusy(true); setNapcatNote("");
-    try {
-      const r = await qqApi.setNapcatAutoStart(next);
-      if (!alive.current) return;
-      setNapcat((prev) => (prev === null ? prev : { ...prev, autoStart: r.autoStart }));
-      setNapcatNote(next
-        ? "已开启：启动小茉时若 NapCat 离线会自动恢复。"
-        : "已关闭自动恢复；下次启动不会拉起 NapCat。");
-    } catch (e: unknown) {
-      if (alive.current) setNapcatNote(e instanceof Error ? e.message : String(e));
-    } finally {
-      if (alive.current) setNapcatAutoBusy(false);
+  /** 探测失败分级对应的「照着修」动作；后端 error 已是一句人话，这里补具体位置/操作。 */
+  const oneBotRepairHint = (reason: qqApi.OneBotLoginInfo["reason"]): string => {
+    switch (reason) {
+      case "empty_addr": return "在下面填好发件地址，点「保存并连接」。";
+      case "bad_addr": return "要带 http:// 写全，如 http://127.0.0.1:3000。";
+      case "refused": return "在协议端网络设置里开启 HTTP 服务（常见 3000 端口），确认端口一致。";
+      case "not_found": return "HTTP API 常见 3000，WebUI 常见 6099 / 5099，别填串了端口。";
+      case "unauthorized": return "协议端设了 access_token 时，小茉这边要填同一个令牌；两边都留空也可。";
+      case "not_logged_in": return "打开协议端控制台用手机 QQ 扫码登录，再点「重试」。";
+      case "bad_response": return "这个地址返回的不是 OneBot 接口，确认填的不是 WebUI 地址。";
+      case "timeout": return "本机地址用 127.0.0.1，确认协议端没被防火墙挡住。";
+      default: return "确认协议端已启动、HTTP 服务已开启，再点「重试」。";
     }
   };
 
-  /** 自动恢复开关：装过托管版才出现；没记住登录账号前不可开启。 */
-  const napcatAutoStartRow = (nc: qqApi.NapcatStatus | null): JSX.Element | null => {
-    if (nc === null || !nc.installed) return null;
-    return (
-      <div className="qq-setting-row">
-        <span className="qq-setting-copy">
-          <strong>随小茉自动恢复</strong>
-          <small>
-            {!nc.rememberedLogin
-              ? "首次扫码登录成功后可用；没有记住账号时不会自动弹二维码。"
-              : nc.autoStart
-                ? "启动时若 NapCat 离线会自动拉起；可能请求管理员权限。"
-                : "启动小茉时不会自动拉起 NapCat。"}
-          </small>
-        </span>
-        <ToggleSwitch
-          ariaLabel="随小茉自动恢复 NapCat"
-          checked={nc.autoStart}
-          disabled={!nc.rememberedLogin || napcatAutoBusy}
-          onChange={(next) => { void setNapcatAuto(next); }} />
-      </div>
-    );
-  };
-
-  /** 托管 NapCat 二维码：拿登录链接渲染成图，首次登录让用户扫一下。 */
-  const [napcatQrDataUrl, setNapcatQrDataUrl] = useState("");
-  useEffect(() => {
-    if (napcatQr === "") { setNapcatQrDataUrl(""); return; }
-    let cancelled = false;
-    import("qrcode").then(({ toDataURL }) => toDataURL(napcatQr, { margin: 1, width: 200 }))
-      .then((url) => { if (!cancelled) setNapcatQrDataUrl(url); })
-      .catch(() => { /* 渲染不出就摆链接 */ });
-    return () => { cancelled = true; };
-  }, [napcatQr]);
-
-  /** 协议端连接面板（离线态共用，绑定与否都在这修）：
-   *  setup = 这位联系人还没绑（首次安装引导）；repair = 已经绑过、协议端临时掉线（恢复语境）。
-   *  两种语境必须不同：绑定态再给「绑定这位联系人」的步骤，人会以为绑定丢了。
-   *  主路径是小茉托管的一键安装/启动/扫码——用户全程只点按钮、扫一次码；
-   *  自备 NapCat 的手动地址连接收进兜底，别让两条路长得一样重要。 */
+  /** 协议端连接面板（离线态共用，绑定与否都在这修）：自备 OneBot v11 协议端，填地址即可。 */
   const obConnectPanel = (mode: "setup" | "repair" = "setup"): JSX.Element => {
-    const nc = napcat;
     const repair = mode === "repair";
-    /** 一键托管流的步骤：装 → 启动登录 → 绑号/恢复。前两步的进度从托管状态实时读出来。 */
-    const obSteps: ChannelStep[] = [
-      { label: "安装 NapCat", state: nc !== null && nc.installed ? "done" : "current", hint: "小茉自动下载（约 20MB），装进数据目录" },
-      {
-        label: "启动并扫码登录",
-        state: nc !== null && nc.loggedIn ? "done" : nc !== null && nc.installed ? "current" : "todo",
-        hint: nc !== null && nc.loggedIn ? `已登录：${nc.nickname}（${nc.uin}）` : "手机 QQ 扫一次码，之后自动登录",
-      },
-      repair
-        ? { label: "恢复收发通道", state: nc !== null && nc.loggedIn ? "current" : "todo", hint: "通道一恢复，这位联系人的 QQ 消息自动接上" }
-        : { label: "绑定这位联系人", state: nc !== null && nc.loggedIn ? "current" : "todo" },
-    ];
     return (
       <div className="ob-connect">
         <div className="ob-connect-head">
-          <span className="ob-connect-title">{repair ? "重新连接 NapCat" : "一键连接 NapCat"}</span>
-          <span className="hint">{repair ? "这位联系人已绑定，协议端临时没连上；修好即恢复收发" : "小茉帮你装好、起好、配好，你只需点按钮、扫一次码"}</span>
+          <span className="ob-connect-title">{repair ? "恢复 OneBot 连接" : "连接 OneBot v11"}</span>
+          <span className="hint">{repair ? "协议端没连上，修好地址即恢复" : "自备协议端，填地址即可"}</span>
         </div>
-        {nc === null ? (
-          <div className="hint">正在检查本机 NapCat…</div>
-        ) : nc.loggedIn && nc.uin !== "" ? (
-          <>
-            <ChannelSteps steps={obSteps} label="NapCat 连接步骤" />
-            {repair ? (
-              <ChannelNote tone="warn">
-                NapCat 显示已登录：{nc.nickname}（{nc.uin}），但小茉暂时连不上它的 HTTP 接口，收发不通。
-                检查下面手动地址里的端口和 NapCat 网络配置是否对得上，或重启 NapCat。
-              </ChannelNote>
-            ) : (
-              <ChannelNote tone="success">
-                NapCat 已就绪：{nc.nickname}（{nc.uin}）已登录，收发通道都开着。绑定入口在下面。
-              </ChannelNote>
-            )}
-          </>
-        ) : (
-          <>
-            <ChannelSteps steps={obSteps} label="NapCat 连接步骤" />
-            {nc.installed && (
-              <div className="qq-settings-list ob-autostart-list">{napcatAutoStartRow(nc)}</div>
-            )}
-            {!nc.installed ? (
-              <div className="wx-actions">
-                <button type="button" className="primary sm" disabled={napcatBusy !== null}
-                  onClick={() => { void runNapcat("install"); }}>
-                  {napcatBusy === "install" ? "正在下载安装…" : "安装 NapCat"}
-                </button>
-              </div>
-            ) : napcatBusy === "start" || (!nc.running && napcatBusy === null && napcatNote === "") ? (
-              <div className="wx-actions">
-                <span className="hint">{napcatBusy === "start" ? "正在启动并配置 NapCat（最长约 3 分钟）…" : "NapCat 已安装，尚未启动"}</span>
-              </div>
-            ) : null}
-            {nc.installed && !nc.running && napcatBusy === null && (
-              <div className="wx-actions">
-                <button type="button" className="primary sm" onClick={() => { void runNapcat("start"); }}>
-                  启动 NapCat
-                </button>
-              </div>
-            )}
-            {napcatQrDataUrl !== "" && (
-              <div className="ob-qr">
-                <img src={napcatQrDataUrl} alt="QQ 登录二维码" width={200} height={200} />
-                <div className="hint">用手机 QQ 扫码登录。扫过一次后小茉会记住这个号，下次启动自动登录。</div>
-              </div>
-            )}
-            {nc.phase === "waiting_qrcode" && napcatQrDataUrl === "" && (
-              <div className="hint">正在生成登录二维码…</div>
-            )}
-          </>
-        )}
-        {napcatNote !== "" && <div className="hint">{napcatNote}</div>}
-
-        {/* 兜底：自备 NapCat 的手动连接。收起，主路径走完的人不该看到这一堆字段。 */}
-        <details className="ob-manual">
-          <summary>我自己已经装了 NapCat，手动填地址</summary>
+        {obStatus === null ? (
+          <ChannelNote tone="info">正在探测…</ChannelNote>
+        ) : !obStatus.reachable ? (
+          <ChannelNote tone="warn">
+            {obStatus.error} {oneBotRepairHint(obStatus.reason)}
+          </ChannelNote>
+        ) : null}
+        <label>HTTP API 地址（发件）
+          <input value={obAddr} placeholder="http://127.0.0.1:3000"
+            onChange={(e) => setObAddr(e.target.value)} />
+        </label>
+        <label>WebSocket 地址（收件，可留空）
+          <input value={obWsAddr} placeholder="ws://127.0.0.1:3001"
+            onChange={(e) => setObWsAddr(e.target.value)} />
+        </label>
+        <div className="wx-actions">
+          <button type="button" className="primary sm" disabled={obAddrBusy}
+            onClick={() => { void connectOneBot(); }}>
+            {obAddrBusy ? "连接中…" : "保存并连接"}
+          </button>
+          <button type="button" className="pf-ghost" disabled={obAddrBusy}
+            onClick={() => { setObStatus(null); setProbeTick((t) => t + 1); }}>
+            重试
+          </button>
+          {obAddrNote !== "" && <span className="hint">{obAddrNote}</span>}
+        </div>
+        <details className="ob-guide">
+          <summary>怎么准备协议端？</summary>
           <div className="hint">
-            NapCat 网络配置里开两个服务再填进来：HTTP 服务器（发件，默认监听 3000）+
-            WebSocket 服务器（收件，默认 3001；不填只发不收）。
-          </div>
-          <label>发件 · HTTP API 地址
-            <input value={obAddr} placeholder="http://127.0.0.1:3000"
-              onChange={(e) => setObAddr(e.target.value)} />
-          </label>
-          <label>收件 · WebSocket 服务器地址
-            <input value={obWsAddr} placeholder="ws://127.0.0.1:3001"
-              onChange={(e) => setObWsAddr(e.target.value)} />
-          </label>
-          <div className="wx-actions">
-            <button type="button" className="primary sm" disabled={obAddrBusy}
-              onClick={() => { void connectOneBot(); }}>
-              {obAddrBusy ? "连接中…" : "保存并连接"}
-            </button>
-            <button type="button" className="pf-ghost" disabled={obAddrBusy}
-              onClick={() => { setObStatus(null); setProbeTick((t) => t + 1); }}>
-              重试
-            </button>
-            {obAddrNote !== "" && <span className="hint">{obAddrNote}</span>}
+            自备兼容 OneBot v11 的协议端并扫码登录 QQ，在协议端开启 HTTP 服务与正向 WS 服务，把地址填到上面。
+            小茉不托管协议端；第三方协议端非官方，有账号风险，想要稳妥请用「官方机器人」。
           </div>
         </details>
       </div>
@@ -406,7 +241,7 @@ export function QQSection({ contactId }: { contactId: string }): JSX.Element {
         } catch { /* 没抓到头像就摆字块，不影响绑定 */ }
       }
     }).catch(() => {
-      if (!cancelled) setObStatus({ reachable: false, userId: "", nickname: "", error: "探测请求失败" });
+      if (!cancelled) setObStatus({ reachable: false, userId: "", nickname: "", reason: "network", error: "探测请求失败，检查小茉后端是否在运行" });
     });
     return () => { cancelled = true; };
   }, [backend, obProbeTick, boundNow]);
@@ -443,7 +278,7 @@ export function QQSection({ contactId }: { contactId: string }): JSX.Element {
     setToggleProactiveBusyId("");
     setClearTarget(null); setClearBusy(false); setRemoveTarget(null); setRemoveBusy(false); setGroupQuery(""); setOpenGroupMenuId(""); setShowConnectionSettings(false);
     setObQqNumber("");   // 换联系人：上一位填的号不能带过来
-    setObOwnerQq(""); setEditingObBind(false); setConfirmSwitchQq(false);
+    setObOwnerQq(""); setEditingObBind(false);
     stopQrPoll(); setQr(null);   // 换联系人：上一位没扫完的码不该继续在后台轮
     boundRef.current = false;   // 换联系人：上一位的绑定状态不能带过来
     void refresh();
@@ -847,9 +682,7 @@ export function QQSection({ contactId }: { contactId: string }): JSX.Element {
         <div>
           <div className="pf-set-title">QQ 连接</div>
           <div className="pf-model-hint">
-            {backend === "onebot"
-              ? "真实 QQ 号登录；私聊和本机共用聊天，QQ 群独立。"
-              : "官方机器人；私聊和本机共用聊天，主动消息需你先发一条。"}
+            {backend === "onebot" ? "自备协议端，真实 QQ 号收发" : "官方机器人，扫码即可用"}
           </div>
         </div>
         <ChannelBadge tone={badgeTone} label={badgeLabel}
@@ -865,7 +698,7 @@ export function QQSection({ contactId }: { contactId: string }): JSX.Element {
         <div className="seg" role="radiogroup" aria-label="当前联系人的 QQ 接入方式">
           <button type="button" className={backend === "official" ? "on" : ""} disabled={backendBusy}
             onClick={() => setConfirmBackend("official")}>
-            官方机器人
+            官方机器人 <span className="qq-backend-rec">推荐</span>
           </button>
           <button type="button" className={backend === "onebot" ? "on" : ""} disabled={backendBusy}
             onClick={() => setConfirmBackend("onebot")}>
@@ -946,12 +779,6 @@ export function QQSection({ contactId }: { contactId: string }): JSX.Element {
                   <div className="ob-account-num">{obStatus.userId}</div>
                 </div>
                 <div className="ob-card-actions">
-                  {napcat?.installed === true && (
-                    <button type="button" className="pf-ghost" disabled={napcatBusy !== null}
-                      onClick={() => setConfirmSwitchQq(true)}>
-                      切换 QQ
-                    </button>
-                  )}
                   <button type="button" className="primary sm" disabled={busy}
                     onClick={() => { void saveOneBotBind(obStatus.userId); }}>
                     {busy ? "绑定中…" : "绑定这个号"}
@@ -1004,12 +831,6 @@ export function QQSection({ contactId }: { contactId: string }): JSX.Element {
                     })()}
                   </div>
                 </div>
-                {napcat?.installed === true && (
-                  <button type="button" className="pf-ghost ob-card-action" disabled={napcatBusy !== null}
-                    onClick={() => setConfirmSwitchQq(true)}>
-                    切换 QQ
-                  </button>
-                )}
               </div>
               <div className="ob-account ob-account-card">
                 {ownerAvatar !== ""
@@ -1302,7 +1123,6 @@ export function QQSection({ contactId }: { contactId: string }): JSX.Element {
               <ToggleSwitch ariaLabel="允许主动发送" checked={binding.proactive} disabled={busy}
                 onChange={(next) => { void patchFlags({ proactive: next }); }} />
             </div>
-            {backend === "onebot" && napcatAutoStartRow(napcat)}
           </div>
           <div className="qq-settings-danger">
             <div className="qq-setting-copy">
@@ -1387,30 +1207,14 @@ export function QQSection({ contactId }: { contactId: string }): JSX.Element {
         </Modal>
       )}
 
-      {confirmSwitchQq && (
-        <Modal onClose={() => { if (napcatBusy === null) setConfirmSwitchQq(false); }} label="切换登录的 QQ" className="wx-modal">
-          <div className="modal-title">切换登录的 QQ？</div>
-          <div className="modal-sub">
-            当前账号会退出，NapCat 重启后显示新的登录二维码。所有使用 OneBot 的联系人会暂时断开，扫码后再重新绑定需要的联系人。
-          </div>
-          <div className="add-row">
-            <button type="button" disabled={napcatBusy !== null} onClick={() => setConfirmSwitchQq(false)}>取消</button>
-            <button type="button" className="primary" disabled={napcatBusy !== null}
-              onClick={() => { setConfirmSwitchQq(false); void runNapcat("relogin"); }}>
-              切换并扫码
-            </button>
-          </div>
-        </Modal>
-      )}
-
       {confirmBackend !== null && (
-        <Modal onClose={() => setConfirmBackend(null)} label="切换当前联系人的 QQ 接入方式" className="wx-modal">
-          <div className="modal-title">切换当前联系人的接入方式？</div>
+        <Modal onClose={() => setConfirmBackend(null)} label="切换 QQ 接入方式" className="wx-modal">
+          <div className="modal-title">切换接入方式？</div>
           <div className="modal-sub">
             {confirmBackend === "onebot"
-              ? "改走 OneBot；官方配置会保留。"
+              ? "改走 OneBot 协议端；官方配置会保留。"
               : "改走官方机器人；OneBot 配置会保留。"}
-            {" "}只影响这位联系人，切换即时生效。
+            {" "}仅影响这位联系人，即时生效。
           </div>
           <div className="add-row">
             <button type="button" onClick={() => setConfirmBackend(null)}>取消</button>

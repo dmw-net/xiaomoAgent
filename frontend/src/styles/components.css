@@ -1472,6 +1472,11 @@ button.art-act.danger:hover:not(:disabled) { color: var(--danger); border-color:
   padding: 1px 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-ink);
   font-size: var(--text-cap); font-weight: 600;
 }
+.qq-backend-rec {
+  margin-left: 4px; padding: 1px 6px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--accent-ink);
+  font-size: var(--text-cap); font-weight: 600;
+}
 .qq-backend-note {
   display: flex; align-items: center; gap: var(--space-4); flex-wrap: wrap;
   padding: var(--space-2) var(--space-4); border-radius: var(--radius-md);
@@ -1502,17 +1507,13 @@ button.art-act.danger:hover:not(:disabled) { color: var(--danger); border-color:
 /* 就地编辑：与首次绑定表单同一套字段皮（.qq-creds），标题行说明「这是改，不是绑」。 */
 .ob-edit-head { display: flex; align-items: baseline; gap: var(--space-3); flex-wrap: wrap; }
 .ob-edit-title { font-weight: 600; font-size: var(--text-note); color: var(--text-muted); }
-/* OneBot 连接面板：指引 + 地址就地改 + 保存并连接。 */
-/* OneBot 连接面板：一键托管流 + 手动兜底（收起）。 */
+/* OneBot 连接面板：步骤指引 + 自备协议端地址 + 保存并连接。 */
 .ob-connect { display: flex; flex-direction: column; gap: var(--space-3); }
 .ob-connect-head { display: flex; align-items: baseline; gap: var(--space-3); flex-wrap: wrap; }
 .ob-connect-title { font-weight: 600; font-size: var(--text-note); color: var(--text-muted); }
-.ob-qr { display: flex; align-items: center; gap: var(--space-4); }
-.ob-qr img { border-radius: var(--radius-md); border: 1px solid var(--border); background: #fff; }
-.ob-manual summary { cursor: pointer; font-size: var(--text-note); color: var(--text-muted); }
-.ob-manual[open] summary { margin-bottom: var(--space-3); }
-.ob-manual label { display: block; font-size: var(--text-note); color: var(--text-muted); margin-top: var(--space-3); }
-.ob-manual label > input { display: block; width: 100%; margin-top: var(--space-2); }
+.ob-guide summary { cursor: pointer; font-size: var(--text-note); color: var(--text-muted); }
+.ob-guide[open] summary { margin-bottom: var(--space-2); }
+.ob-guide .hint + .hint { margin-top: var(--space-2); }
 .qq-creds label { display: block; font-size: var(--text-note); color: var(--text-muted); }
 .qq-creds label > input { display: block; width: 100%; margin-top: var(--space-2); }
 /* 绑定码要能整串选中、能复制：等宽 + 可选，别让它跟着行高被截断。
@@ -2912,8 +2913,6 @@ input[type="range"]:focus-visible { outline: 2px solid var(--focus-ring); outlin
   min-height: 62px; padding: var(--space-3) 0;
 }
 .qq-setting-row + .qq-setting-row { border-top: 1px solid var(--border); }
-/* 离线引导里的独立偏好组：它跟步骤列表同列，不再叠默认的 margin-top。 */
-.ob-autostart-list { margin-top: 0; }
 .qq-setting-copy { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 2px; }
 .qq-setting-copy strong { color: var(--text); font-size: var(--text-note); font-weight: 600; }
 .qq-setting-copy small { color: var(--text-muted); font-size: var(--text-aux); line-height: 1.45; }

@@ -165,9 +165,9 @@ export const config = Object.freeze({
   /**
    * QQ 通道后端选择：
    *  - "official"（默认）走腾讯官方 Bot API（api.bot.qq.com，C2C/群 intent）。
-   *  - "onebot" 走 OneBot v11 协议端（NapCat / go-cqhttp / LLOneBot 等），用真实 QQ 号扫码登录，
+   *  - "onebot" 走自备的 OneBot v11 协议端，用真实 QQ 号扫码登录，
    *    可主动发群消息、管群，适合官方 Bot 权限不够的场景。出站走该协议端 HTTP API，
-   *    入站靠它推 forward websocket 事件。
+   *    入站靠它推 forward websocket 事件；小茉不托管协议端，只连填进来的地址。
    */
   qq: Object.freeze({
     backend: str("QQ_BACKEND", "official") === "onebot" ? "onebot" : "official",

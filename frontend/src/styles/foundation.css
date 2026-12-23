@@ -870,30 +870,33 @@ input, textarea {
 
 /* ── 关于弹窗 ──
    遮罩/圆角/阴影/焦点陷阱全部由通用 <Modal> 提供（components.css 的 .modal-card，
-   后加载、同权重会盖掉这里），所以只留这块内容特有的宽度和居中排版，
-   并用 .modal-card.about-card 提权，与 .ml-form.modal-card 同一套路。 */
+   后加载、同权重会盖掉这里），所以只留这块内容特有的宽度与排版，
+   并用 .modal-card.about-card 提权，与 .ml-form.modal-card 同一套路。
+   宽度给到 460：340 的窄条在「发现新版本」态会被撑成 1:2.3 的细高柱，
+   条文和更新说明每行只放得下十几个字；放宽后同样的内容矮一截、行宽也回到好读的区间。 */
 .modal-card.about-card {
-  width: min(300px, calc(100vw - 32px)); padding: var(--space-7) var(--space-6) var(--space-5);
-  text-align: center;
+  width: min(460px, calc(100vw - 24px));
+  padding: var(--space-8) var(--space-10) var(--space-5);
+  text-align: left;
 }
-.about-mark {
-  display: block; width: 56px; height: 56px;
-  margin: 0 auto var(--space-3); border-radius: var(--radius-2xl);
+/* 头部横排：图标 + 名称/版本 + 一句话定位。比居中竖排省掉三行高度，宽弹窗左右也不空 */
+.about-head { display: flex; align-items: center; gap: var(--space-5); }
+.about-mark { flex: none; width: 52px; height: 52px; border-radius: var(--radius-2xl); }
+.about-id { flex: 1; min-width: 0; }
+.about-name {
+  display: flex; align-items: center; gap: var(--space-2);
+  font-size: var(--text-xl); font-weight: 600; line-height: 1.3; color: var(--text);
 }
-.about-name { font-size: var(--text-xl); font-weight: 600; color: var(--text); }
-.about-name span { font-size: var(--text-aux); font-weight: 400; color: var(--text-subtle); margin-left: var(--space-2); }
-.about-line { font-size: var(--text-base); color: var(--text-muted); margin-top: var(--space-3); line-height: 1.6; }
-.about-dev { font-size: var(--text-note); color: var(--text-muted); margin-top: var(--space-2); }
+.about-ver {
+  padding: 1px var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-full);
+  font-size: var(--text-xs); font-weight: 500; line-height: 1.5; color: var(--text-subtle);
+  font-variant-numeric: tabular-nums;
+}
+.about-line { font-size: var(--text-sm); color: var(--text-muted); margin-top: var(--space-2); line-height: 1.6; }
+.about-dev { font-size: var(--text-note); color: var(--text-muted); margin-top: var(--space-4); }
 .about-dev a { color: var(--accent-ink); text-decoration: none; }
 .about-dev a:hover { text-decoration: underline; }
 .about-dev-sep { margin: 0 var(--space-3); color: var(--text-subtle); }
-/* 「检查更新」那一行（只在桌面外壳里出现）：按钮 + 状态文本。
-   .about-card button 那条通用规则给每个按钮垫了大间距，这里贴回基线，
-   否则按钮会比旁边的文字低半行。 */
-.about-update { display: flex; align-items: center; gap: var(--space-3); margin-top: var(--space-4); }
-.about-update button { margin-top: 0; flex: none; }
-.about-update-note { font-size: var(--text-note); color: var(--text-muted); }
-.about-update-note a { color: var(--accent-ink); text-decoration: none; }
 /* 外链打开失败时贴在链接后面那句（原因 + 原始地址）：单独一行，别和链接挤在一起 */
 .about-link-note {
   display: block; margin-top: var(--space-2); color: var(--danger, var(--text-muted));
@@ -906,8 +909,105 @@ input, textarea {
 }
 .about-legal div + div { margin-top: var(--space-2); }
 .about-legal b { color: var(--text-muted); font-weight: 600; margin-right: 2px; }
-/* 关闭钮用全局 button.primary 的皮，这里只补它与正文的间距 */
-.about-card button { margin-top: var(--space-5); }
+/* 关闭钮收到右下角的小号中性按钮：不和更新卡里的「立即更新」抢强调色 */
+.about-foot { display: flex; justify-content: flex-end; margin-top: var(--space-5); }
+.about-foot button { margin-top: 0; }
+
+/* ── 应用更新卡（关于弹窗 / 设置·关于 共用）──
+   把「检查 → 发现新版本 → 下载 → 安装」收进同一张卡：状态图标 + 标题/副标题 +
+   更新说明 + 进度条 + 动作行。窄弹窗里也按竖排堆叠，不靠单行文字硬挤。 */
+.up-card {
+  margin-top: var(--space-5);
+  padding: var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-sunken);
+  text-align: left;
+  transition: border-color var(--dur-base) var(--ease-out), background-color var(--dur-base) var(--ease-out);
+}
+/* 卡片本身只作程序化焦点落点（动作按钮卸载时接住焦点），不画焦点环 */
+.up-card:focus { outline: none; }
+.up-card.tone-accent {
+  border-color: var(--sel-border);
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-sunken));
+}
+.up-card.tone-danger {
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
+  background: color-mix(in srgb, var(--danger) 5%, var(--bg-sunken));
+}
+.up-head { display: flex; align-items: flex-start; gap: var(--space-4); }
+.up-ico {
+  flex: none; width: 30px; height: 30px; display: grid; place-items: center;
+  border-radius: var(--radius-md);
+  background: var(--accent-soft); color: var(--accent-ink);
+}
+.up-ico.accent { background: var(--accent); color: var(--accent-text); }
+.up-ico.ok { background: var(--success-soft); color: var(--success); }
+.up-ico.danger { background: var(--danger-soft); color: var(--danger); }
+.up-headtext { flex: 1; min-width: 0; }
+.up-title { display: block; font-size: var(--text-base); font-weight: 600; line-height: 1.45; color: var(--text); }
+.up-title em { font-style: normal; color: var(--accent-ink); font-variant-numeric: tabular-nums; }
+.up-sub { display: block; margin-top: 2px; font-size: var(--text-sm); line-height: 1.55; color: var(--text-muted); }
+.up-sub.err { color: var(--danger); word-break: break-word; }
+.up-pct { flex: none; padding-top: 1px; font-size: var(--text-note); font-weight: 600; color: var(--accent-ink); font-variant-numeric: tabular-nums; }
+
+.up-notes {
+  margin-top: var(--space-4); padding: var(--space-4);
+  max-height: 128px; overflow-y: auto; overscroll-behavior: contain;
+  scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent;
+  border: 1px solid var(--border); border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  font-size: var(--text-note); line-height: 1.65; color: var(--text-muted);
+}
+.up-note-head { font-size: var(--text-cap); font-weight: 600; color: var(--text); }
+.up-note-head:not(:first-child) { margin-top: var(--space-3); }
+.up-note-item { position: relative; padding-left: var(--space-5); }
+.up-note-item::before {
+  content: ""; position: absolute; left: 2px; top: .68em;
+  width: 4px; height: 4px; border-radius: 50%; background: var(--accent); opacity: .7;
+}
+.up-note-item:not(:first-child), .up-note-p:not(:first-child) { margin-top: var(--space-2); }
+
+.up-progress {
+  height: 6px; margin-top: var(--space-4); overflow: hidden;
+  border: 1px solid var(--border); border-radius: var(--radius-full);
+  background: var(--bg-elevated);
+}
+.up-progress > i {
+  display: block; height: 100%; min-width: 8px; border-radius: inherit;
+  background: var(--accent);
+  transition: width var(--dur-base) var(--ease-out);
+}
+/* 拿不到总长时用往复条表示「还在下」，避免卡在某个百分比上像死机；
+   1.1s 循环属氛围类，不在三档微交互时长内，就近注释豁免。 */
+.up-progress.indeterminate > i { width: 35%; animation: transferSlide 1.1s ease-in-out infinite; }
+/* 进度条下方一行：左「已下载 / 总量」，右「速度」。数字等宽，速度用强调色点一下 */
+.up-progress-meta {
+  display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-4);
+  margin-top: var(--space-2);
+  font-size: var(--text-sm); color: var(--text-muted); font-variant-numeric: tabular-nums;
+}
+.up-speed { flex: none; font-weight: 500; color: var(--accent-ink); }
+
+.up-actions {
+  display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4); margin-top: var(--space-4);
+}
+.up-card .up-actions button {
+  display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2);
+  margin-top: 0; flex: none;
+}
+.up-card .up-actions button svg { flex: none; }
+.up-link {
+  display: inline-flex; align-items: center; gap: var(--space-1);
+  font-size: var(--text-note); color: var(--accent-ink);
+}
+.up-link:hover { text-decoration: underline; }
+.up-actions .about-link-note { flex-basis: 100%; margin-top: 0; }
+
+@media (prefers-reduced-motion: reduce) {
+  .up-progress.indeterminate > i { animation: none; }
+}
 
 /* ── 中栏：微信式列表流（会话 + 面板入口），不用卡片 ── */
 #side {

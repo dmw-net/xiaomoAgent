@@ -6,7 +6,9 @@ export default function AboutDialog({ onClose }: { onClose: () => void }): JSX.E
   return (
     <Modal onClose={onClose} label="关于小茉" className="about-card">
       <AboutBody />
-      <button type="button" id="aboutClose" className="primary" onClick={onClose}>关闭</button>
+      <div className="about-foot">
+        <button type="button" id="aboutClose" className="btn sm" onClick={onClose}>关闭</button>
+      </div>
     </Modal>
   );
 }
